@@ -1,0 +1,15 @@
+[package]
+name = "rdesk-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+rdesk-core = { path = "../rdesk-core" }
+tokio.workspace = true
+tokio-tungstenite = { version = "0.26" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
