@@ -99,7 +99,17 @@ https://rdesk-relay.riki-api.online/?id=<9-digit host id>&share=<DC-code>&name=<
 - `name` (≤ 40 chars) → shown to the owner in the join request and roster.
 - Share codes are never saved as credentials or recent devices.
 
-### postMessage (only with origin `https://thak.app`)
+### postMessage (only with Thak origins)
+Allowed origins: `https://thak.app` (web and the Electron app), `capacitor://localhost` (iOS app),
+`https://localhost` (Android app). When embedded, the PWA does not register its service worker
+(an update would auto-reload the frame and drop the session).
+
+After `disconnect`, the frame posts `disconnected` once it has sent Disconnect/CloseSession;
+waiting for that (with a short timeout) before removing the iframe lets the close reach the host
+cleanly. Removing the frame immediately also ends the session, just less gracefully.
+
+Suggested iframe: `sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"`,
+`allow="clipboard-write; fullscreen; autoplay; screen-wake-lock"`. No popups or modals are used.
 Parent → DeskControl frame: `{ target: 'deskcontrol', type, ... }`
 
 | type | fields | effect |
@@ -108,7 +118,7 @@ Parent → DeskControl frame: `{ target: 'deskcontrol', type, ... }`
 | `start-share` | – | owner starts sharing (must already be connected) |
 | `disconnect` | – | leave (member) / end the session (owner) |
 
-DeskControl frame → parent (`targetOrigin = 'https://thak.app'`): `{ source: 'deskcontrol', type, ... }`
+DeskControl frame → parent (posted to each allowed origin as `targetOrigin`): `{ source: 'deskcontrol', type, ... }`
 
 | type | fields |
 |---|---|

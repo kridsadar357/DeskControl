@@ -35,8 +35,10 @@ function releaseWakeLock() {
   } catch (_) {}
 }
 
-// Register Service Worker with immediate update + auto-reload on new version
-if ('serviceWorker' in navigator) {
+// Register Service Worker with immediate update + auto-reload on new version.
+// Not when embedded (Thak calls): an auto-reload would drop the session, and for a
+// shared session's owner that ends it for everyone.
+if ('serviceWorker' in navigator && window.parent === window) {
   let refreshing = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (refreshing) return;
@@ -134,7 +136,9 @@ const urlJoin = (() => {
 })();
 const clientDisplayName = (urlParams.get('name') || '').trim().slice(0, 40) || STORAGE_UNATTENDED_NOTE;
 // Embedding host (Thak) that may receive share events / send join commands.
-const EMBED_ORIGINS = ['https://thak.app'];
+// thak.app = web + Electron desktop; capacitor://localhost = iOS app; https://localhost = Android app
+// (Capacitor defaults, see sign/web/capacitor.config.ts).
+const EMBED_ORIGINS = ['https://thak.app', 'capacitor://localhost', 'https://localhost'];
 const embedded = window.parent !== window;
 function notifyEmbedder(type, data) {
   if (!embedded) return;
