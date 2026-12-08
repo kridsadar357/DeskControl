@@ -1,4 +1,14 @@
 /target
+/target_next
+/mobile/android/local.properties
+/mobile/android/.gradle
+/mobile/android/app/.cxx
+/mobile/android/app/build
+/mobile/android/build
+/mobile/android/app/src/main/jniLibs
+/mobile/android/gradle
+/mobile/android/gradlew
+/mobile/android/gradlew.bat
 **/*.rs.bk
 *.pdb
 *.log

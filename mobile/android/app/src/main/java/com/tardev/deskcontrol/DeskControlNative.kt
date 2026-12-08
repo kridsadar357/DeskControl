@@ -19,5 +19,10 @@ object DeskControlNative {
     @JvmStatic external fun nativeMouseButton(handle: Long, button: Int, pressed: Boolean, xNorm: Float, yNorm: Float, monitorIndex: Int)
     @JvmStatic external fun nativeUnicodeText(handle: Long, text: String)
     @JvmStatic external fun nativeSendKey(handle: Long, vk: Int, extended: Boolean, pressed: Boolean)
+    @JvmStatic external fun nativeMouseWheel(handle: Long, deltaX: Int, deltaY: Int)
+    @JvmStatic external fun nativeSendChat(handle: Long, text: String)
+    @JvmStatic external fun nativeSelectMonitor(handle: Long, monitorIndex: Int)
+    @JvmStatic external fun nativeRequestKeyframe(handle: Long)
     @JvmStatic external fun nativeDisconnect(handle: Long)
+    @JvmStatic external fun nativeDestroy(handle: Long)
 }

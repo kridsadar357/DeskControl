@@ -156,3 +156,41 @@ Java_com_tardev_deskcontrol_DeskControlNative_nativeDisconnect(JNIEnv *env, jcla
     (void)env; (void)clazz;
     rdesk_mobile_disconnect((RdeskMobileHandle *)(uintptr_t)handle);
 }
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeMouseWheel(
+    JNIEnv *env, jclass clazz, jlong handle, jint dx, jint dy
+) {
+    (void)env; (void)clazz;
+    rdesk_mobile_send_mouse_wheel((RdeskMobileHandle *)(uintptr_t)handle, (int32_t)dx, (int32_t)dy);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeSendChat(
+    JNIEnv *env, jclass clazz, jlong handle, jstring text
+) {
+    (void)clazz;
+    const char *t_c = (*env)->GetStringUTFChars(env, text, NULL);
+    rdesk_mobile_send_chat((RdeskMobileHandle *)(uintptr_t)handle, t_c);
+    (*env)->ReleaseStringUTFChars(env, text, t_c);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeSelectMonitor(
+    JNIEnv *env, jclass clazz, jlong handle, jint monitor_index
+) {
+    (void)env; (void)clazz;
+    rdesk_mobile_select_monitor((RdeskMobileHandle *)(uintptr_t)handle, (uint32_t)monitor_index);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeRequestKeyframe(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env; (void)clazz;
+    rdesk_mobile_request_keyframe((RdeskMobileHandle *)(uintptr_t)handle);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeDestroy(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env; (void)clazz;
+    rdesk_mobile_destroy((RdeskMobileHandle *)(uintptr_t)handle);
+}

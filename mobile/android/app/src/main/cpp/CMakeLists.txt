@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(rdesk_jni C)
 
-set(RDESK_FFI_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../crates/rdesk-mobile-ffi/include")
+set(RDESK_FFI_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../crates/rdesk-mobile-ffi/include")
 set(RDESK_JNILIBS "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}")
 
 add_library(rdesk_mobile_ffi SHARED IMPORTED)
