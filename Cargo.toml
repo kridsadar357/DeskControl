@@ -4,6 +4,7 @@ members = [
     "crates/rdesk-core",
     "crates/rdesk-relay",
     "crates/rdesk-app",
+    "crates/rdesk-mobile-ffi",
 ]
 
 [workspace.package]

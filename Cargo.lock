@@ -3081,6 +3081,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdesk-mobile-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "rdesk-core",
+ "rdesk-relay",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "rdesk-relay"
 version = "0.1.0"
 dependencies = [

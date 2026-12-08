@@ -1,0 +1,4 @@
+module RdeskMobileFFI {
+    header "rdesk_mobile.h"
+    export *
+}
