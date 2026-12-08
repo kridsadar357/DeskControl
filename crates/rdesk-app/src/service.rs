@@ -127,6 +127,10 @@ mod win_impl {
         }
 
         report_service_status(SERVICE_START_PENDING, 0);
+        let Some(_svc_guard) = crate::tray::try_acquire_service_instance() else {
+            report_service_status(SERVICE_STOPPED, 1);
+            return;
+        };
         report_service_status(SERVICE_RUNNING, 0);
 
         let exe_path = std::env::current_exe().unwrap_or_default();

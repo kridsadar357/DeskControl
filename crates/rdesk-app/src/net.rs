@@ -104,6 +104,7 @@ pub enum ViewerEvent {
 #[derive(Debug, Clone)]
 pub enum HostEvent {
     RelayStatusChanged(RelayStatus),
+    ServiceHostMode(bool),
     PeersStatus(Vec<PeerId>),
     OtpRotated(String),
     ConsentRequested(PendingConsentRequest),
@@ -175,6 +176,7 @@ enum NetCommand {
     },
     DisconnectAllHostSessions,
     CheckPeers(Vec<PeerId>),
+    SetViewerOnlyRelay(bool),
 }
 
 #[allow(dead_code)]
@@ -266,12 +268,15 @@ impl NetworkEngineHandle {
     pub fn check_peers(&self, peer_ids: Vec<PeerId>) {
         let _ = self.cmd_tx.try_send(NetCommand::CheckPeers(peer_ids));
     }
+    pub fn set_viewer_only_relay(&self, viewer_only: bool) {
+        let _ = self.cmd_tx.try_send(NetCommand::SetViewerOnlyRelay(viewer_only));
+    }
 }
 
 struct SharedState {
     identity: IdentityKeys,
-    relay_identity: IdentityKeys,
-    viewer_only_relay: bool,
+    relay_identity: RwLock<IdentityKeys>,
+    viewer_only_relay: RwLock<bool>,
     config: RwLock<AppConfig>,
     current_otp: RwLock<String>,
     rate_limiter: StdMutex<AuthRateLimiter>,
@@ -341,8 +346,8 @@ pub fn spawn_network_engine_with_mode(
 
     let shared = Arc::new(SharedState {
         identity,
-        relay_identity,
-        viewer_only_relay,
+        relay_identity: RwLock::new(relay_identity),
+        viewer_only_relay: RwLock::new(viewer_only_relay),
         config: RwLock::new(initial_config.clone()),
         current_otp: RwLock::new(initial_otp),
         rate_limiter: StdMutex::new(AuthRateLimiter::default()),
@@ -362,8 +367,12 @@ pub fn spawn_network_engine_with_mode(
     });
 
     rt.spawn(async move {
-        // Bind Direct TCP listener
-        let preferred_port = initial_config.direct_tcp_port;
+        // Bind Direct TCP listener (ephemeral port 0 in viewer-only mode so Service keeps preferred_port)
+        let preferred_port = if viewer_only_relay {
+            0
+        } else {
+            initial_config.direct_tcp_port
+        };
         let tcp_listener = match TcpListener::bind(("0.0.0.0", preferred_port)).await {
             Ok(l) => Some(l),
             Err(_) => TcpListener::bind("0.0.0.0:0").await.ok(),
@@ -435,6 +444,47 @@ pub fn spawn_network_engine_with_mode(
                 }
             }
         });
+
+        // Dynamic Windows Service watcher (for GUI mode): if Windows Service starts while GUI is open,
+        // automatically yield the host PeerId and switch GUI to ephemeral viewer-only relay identity.
+        #[cfg(all(windows, not(test)))]
+        {
+            let is_service_proc = std::env::args().any(|a| a == "--service" || a == "--host-agent");
+            if !is_service_proc {
+                let s_watch = Arc::clone(&shared);
+                let reload_watch = relay_reload_tx.clone();
+                let h_tx_watch = host_events_tx.clone();
+                let r_cb_watch = Arc::clone(&repaint_cb);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let (_, svc_running) = crate::service::is_service_installed_and_running();
+                        let cur_vo = *s_watch.viewer_only_relay.read().await;
+                        if svc_running && !cur_vo {
+                            *s_watch.viewer_only_relay.write().await = true;
+                            *s_watch.relay_identity.write().await = IdentityKeys::generate();
+                            let mut map = s_watch.active_host_sessions.write().await;
+                            for (_, mut ctrl) in map.drain() {
+                                if let Some(cancel) = ctrl.cancel_tx.take() {
+                                    let _ = cancel.send("yielded host role to Windows service".into());
+                                }
+                            }
+                            let url = s_watch.config.read().await.relay_url.clone();
+                            let _ = reload_watch.send(url).await;
+                            let _ = h_tx_watch.send(HostEvent::ServiceHostMode(true));
+                            r_cb_watch();
+                        } else if !svc_running && cur_vo {
+                            *s_watch.viewer_only_relay.write().await = false;
+                            *s_watch.relay_identity.write().await = s_watch.identity.clone();
+                            let url = s_watch.config.read().await.relay_url.clone();
+                            let _ = reload_watch.send(url).await;
+                            let _ = h_tx_watch.send(HostEvent::ServiceHostMode(false));
+                            r_cb_watch();
+                        }
+                    }
+                });
+            }
+        }
 
         let mut next_req_id: u64 = 1;
         while let Some(cmd) = cmd_rx.recv().await {
@@ -597,6 +647,29 @@ pub fn spawn_network_engine_with_mode(
                         }
                     }
                 }
+                NetCommand::SetViewerOnlyRelay(enabled) => {
+                    let cur = *shared.viewer_only_relay.read().await;
+                    if cur != enabled {
+                        *shared.viewer_only_relay.write().await = enabled;
+                        *shared.relay_identity.write().await = if enabled {
+                            IdentityKeys::generate()
+                        } else {
+                            shared.identity.clone()
+                        };
+                        if enabled {
+                            let mut map = shared.active_host_sessions.write().await;
+                            for (_, mut ctrl) in map.drain() {
+                                if let Some(cancel) = ctrl.cancel_tx.take() {
+                                    let _ = cancel.send("switched to viewer-only mode".into());
+                                }
+                            }
+                        }
+                        let url = shared.config.read().await.relay_url.clone();
+                        let _ = relay_reload_tx.send(url).await;
+                        let _ = host_events_tx.send(HostEvent::ServiceHostMode(enabled));
+                        repaint_cb();
+                    }
+                }
                 NetCommand::DisconnectAllHostSessions => {
                     let mut map = shared.active_host_sessions.write().await;
                     for (_, mut ctrl) in map.drain() {
@@ -692,12 +765,13 @@ async fn run_relay_connection(
     }
 
     let cands = current_candidates(&shared).await;
+    let reg_id = shared.relay_identity.read().await.clone();
     let reg = RelayMessage::RegisterPeer {
-        peer_id: shared.relay_identity.peer_id,
-        id_salt: shared.relay_identity.id_salt,
-        ed25519_pk: shared.relay_identity.ed25519_public,
-        x25519_pk: shared.relay_identity.x25519_public,
-        signature: shared.relay_identity.sign_registration(&nonce),
+        peer_id: reg_id.peer_id,
+        id_salt: reg_id.id_salt,
+        ed25519_pk: reg_id.ed25519_public,
+        x25519_pk: reg_id.x25519_public,
+        signature: reg_id.sign_registration(&nonce),
         local_candidates: cands,
     };
     if let Ok(bytes) = encode_versioned(&reg) {
@@ -815,7 +889,8 @@ async fn handle_relay_inbound(
             direct_candidates,
             ..
         } => {
-            let allow = !shared.viewer_only_relay && shared.config.read().await.allow_incoming;
+            let vo = *shared.viewer_only_relay.read().await;
+            let allow = !vo && shared.config.read().await.allow_incoming;
             if !allow {
                 let _ = relay_tx
                     .send(RelayMessage::CloseSession {
@@ -1247,7 +1322,7 @@ async fn run_viewer_connect(
 
     // 1. Try Direct LAN TCP candidates in parallel
     if !ack.direct_candidates.tcp_addrs.is_empty() {
-        let my_id = shared.relay_identity.peer_id.0;
+        let my_id = shared.relay_identity.read().await.peer_id.0;
         let mut futs = Vec::new();
         for addr in ack.direct_candidates.tcp_addrs.iter().copied() {
             futs.push(tokio::spawn(async move {
@@ -1322,9 +1397,10 @@ async fn run_viewer_connect(
     });
 
     // Execute Noise_XX initiator handshake
+    let initiator_id = shared.relay_identity.read().await.clone();
     let mut hs = match NoiseHandshake::new(
         NoiseRole::Initiator,
-        shared.relay_identity.clone(),
+        initiator_id,
         Some(target_id),
     ) {
         Ok(h) => h,

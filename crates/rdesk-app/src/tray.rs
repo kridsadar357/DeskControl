@@ -48,6 +48,17 @@ mod win {
         }
     }
 
+    pub fn try_acquire_service_instance() -> Option<SingleInstanceGuard> {
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Global\\DeskControlServiceSingleton")).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
+
     pub fn restore_main_window() {
         unsafe {
             if let Ok(hwnd) = FindWindowW(None, w!("DeskControl")) {
@@ -241,13 +252,18 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{restore_main_window, spawn_tray, try_acquire_single_instance};
+pub use win::{restore_main_window, spawn_tray, try_acquire_service_instance, try_acquire_single_instance};
 
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
 pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
+#[cfg(not(windows))]
+pub fn try_acquire_service_instance() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 

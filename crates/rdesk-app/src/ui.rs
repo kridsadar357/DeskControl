@@ -629,6 +629,9 @@ impl RdeskApp {
                     self.relay_status = st;
                     self.last_presence_check = Instant::now() - Duration::from_secs(10);
                 }
+                HostEvent::ServiceHostMode(active) => {
+                    self.service_active = active;
+                }
                 HostEvent::PeersStatus(online) => {
                     self.online_peers = online.into_iter().collect();
                 }
@@ -1529,6 +1532,7 @@ impl RdeskApp {
                                         .clicked()
                                     {
                                         let _ = save_config(&self.data_dir, &self.config);
+                                        self.net.set_viewer_only_relay(true);
                                         match launch_elevated_service_action(true, &self.data_dir) {
                                             Ok(()) => {
                                                 self.service_status_cache = None;
