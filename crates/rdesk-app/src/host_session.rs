@@ -34,10 +34,24 @@ pub enum HostWorkerCmd {
     Stop,
 }
 
+/// Extra sessions (shared-session members) that receive copies of every encoded video frame.
+pub type VideoFanout = std::sync::Arc<std::sync::Mutex<Vec<(u64, mpsc::Sender<SessionMessage>)>>>;
+
+/// Cloneable command handle to a running worker (used by shared-session members).
+#[derive(Clone)]
+pub struct HostWorkerHandle(std_mpsc::Sender<HostWorkerCmd>);
+
+impl HostWorkerHandle {
+    pub fn send(&self, cmd: HostWorkerCmd) {
+        let _ = self.0.send(cmd);
+    }
+}
+
 pub struct HostSessionWorker {
     cmd_tx: std_mpsc::Sender<HostWorkerCmd>,
     clipboard: Option<ClipboardSyncHandle>,
     audio: Option<HostAudioCapture>,
+    fanout: VideoFanout,
 }
 
 impl HostSessionWorker {
@@ -172,17 +186,28 @@ impl HostSessionWorker {
             })
             .expect("spawn cmd router thread");
 
+        let fanout: VideoFanout = Default::default();
+        let fanout_loop = fanout.clone();
         std::thread::Builder::new()
             .name("rdesk-host-stream".into())
             .spawn(move || {
-                run_capture_encode_loop(cfg, outbound_tx, cmd_rx);
+                run_capture_encode_loop(cfg, outbound_tx, cmd_rx, fanout_loop);
             })
             .expect("spawn capture thread");
         Self {
             cmd_tx: bridge_tx,
             clipboard,
             audio,
+            fanout,
         }
+    }
+
+    pub fn handle(&self) -> HostWorkerHandle {
+        HostWorkerHandle(self.cmd_tx.clone())
+    }
+
+    pub fn fanout(&self) -> VideoFanout {
+        self.fanout.clone()
     }
 
     pub fn send(&self, cmd: HostWorkerCmd) {
@@ -274,7 +299,9 @@ fn run_capture_encode_loop(
     cfg: AppConfig,
     outbound_tx: mpsc::Sender<SessionMessage>,
     cmd_rx: std_mpsc::Receiver<HostWorkerCmd>,
+    fanout: VideoFanout,
 ) {
+    let mut last_member_kf = Instant::now() - Duration::from_secs(10);
     let mut capturer = match ScreenCapturer::new(0) {
         Ok(c) => c,
         Err(e) => {
@@ -422,6 +449,23 @@ fn run_capture_encode_loop(
                             seq,
                             data: chunk.data,
                         };
+                        // Shared-session members get the same encoded frame (encode once).
+                        let members = fanout.lock().map(|m| m.clone()).unwrap_or_default();
+                        if !members.is_empty() {
+                            let mut member_dropped = false;
+                            for (_, tx) in &members {
+                                if tx.capacity() <= 16
+                                    || tx.try_send(SessionMessage::VideoFrame(pkt.clone())).is_err()
+                                {
+                                    member_dropped = true;
+                                }
+                            }
+                            // A member that missed a frame can't decode until the next keyframe.
+                            if member_dropped && last_member_kf.elapsed() >= Duration::from_secs(1) {
+                                last_member_kf = Instant::now();
+                                need_keyframe = true;
+                            }
+                        }
                         if outbound_tx.try_send(SessionMessage::VideoFrame(pkt)).is_err() {
                             stats.send_fail += 1;
                             cur_kbps = ((cur_kbps * 3) / 4).max(min_kbps);

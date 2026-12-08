@@ -155,6 +155,7 @@
         <span class="live-dot"></span>
         <strong id="session-title" class="tb-title">TARDEV</strong>
         <span id="session-stats" class="pill-mini">--</span>
+        <span id="share-pill" class="pill-mini share-pill hidden"></span>
       </div>
       <div class="tb-right">
         <button id="zoom-reset-btn" type="button" class="tb-icon-btn accent hidden">1x</button>
@@ -162,6 +163,7 @@
         <button id="keys-toggle-btn" type="button" class="tb-icon-btn" title="Special Keys">⌘</button>
         <button id="files-btn" type="button" class="tb-icon-btn" title="Files">📁</button>
         <button id="chat-btn" type="button" class="tb-icon-btn" title="Chat">💬</button>
+        <button id="share-btn" type="button" class="tb-icon-btn" title="Share session">👥</button>
         <button id="more-btn" type="button" class="tb-icon-btn" title="Options">⋯</button>
         <button id="hide-bar-btn" type="button" class="tb-icon-btn" title="Hide bar">▲</button>
         <button id="disconnect-btn" type="button" class="tb-icon-btn danger" title="Disconnect">✕</button>
@@ -250,6 +252,14 @@
         <input id="chat-input" type="text" placeholder="Type a message..." enterkeyhint="send" autocomplete="off" />
         <button type="submit" class="btn-primary-sm">Send</button>
       </form>
+    </aside>
+
+    <aside id="share-drawer" class="chat-drawer share-drawer hidden">
+      <div class="chat-head">
+        <strong id="share-title">Share session</strong>
+        <button id="close-share-btn" type="button" class="drawer-close-btn" aria-label="Close share">✕</button>
+      </div>
+      <div id="share-body" class="share-body"></div>
     </aside>
 
     <aside id="files-drawer" class="files-drawer hidden">

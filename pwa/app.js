@@ -35,8 +35,10 @@ function releaseWakeLock() {
   } catch (_) {}
 }
 
-// Register Service Worker with immediate update + auto-reload on new version
-if ('serviceWorker' in navigator) {
+// Register Service Worker with immediate update + auto-reload on new version.
+// Not when embedded (Thak calls): an auto-reload would drop the session, and for a
+// shared session's owner that ends it for everyone.
+if ('serviceWorker' in navigator && window.parent === window) {
   let refreshing = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (refreshing) return;
@@ -113,6 +115,37 @@ const chatMessagesEl = document.getElementById('chat-messages');
 const chatForm = document.getElementById('chat-form');
 const chatInput = document.getElementById('chat-input');
 const kbdHidePill = document.getElementById('kbd-hide-pill');
+const shareBtn = document.getElementById('share-btn');
+const shareDrawer = document.getElementById('share-drawer');
+const shareBody = document.getElementById('share-body');
+const shareTitle = document.getElementById('share-title');
+const closeShareBtn = document.getElementById('close-share-btn');
+const sharePill = document.getElementById('share-pill');
+
+// ── Shared session helpers ──
+const looksLikeShareCode = (pw) => {
+  const c = (pw || '').replace(/[^A-Za-z0-9]/g, '');
+  return c.length === 14 && c.slice(0, 2).toUpperCase() === 'DC';
+};
+// Optional deep link: /?id=123456789&share=DC-XXXX-XXXX-XXXX&name=Somchai (used by Thak Meeting).
+const urlParams = new URLSearchParams(location.search);
+const urlJoin = (() => {
+  const id = (urlParams.get('id') || '').replace(/\D/g, '');
+  const share = urlParams.get('share') || '';
+  return id.length === 9 ? { id: Number(id), share } : null;
+})();
+const clientDisplayName = (urlParams.get('name') || '').trim().slice(0, 40) || STORAGE_UNATTENDED_NOTE;
+// Embedding host (Thak) that may receive share events / send join commands.
+// thak.app = web + Electron desktop; capacitor://localhost = iOS app; https://localhost = Android app
+// (Capacitor defaults, see sign/web/capacitor.config.ts).
+const EMBED_ORIGINS = ['https://thak.app', 'capacitor://localhost', 'https://localhost'];
+const embedded = window.parent !== window;
+function notifyEmbedder(type, data) {
+  if (!embedded) return;
+  for (const origin of EMBED_ORIGINS) {
+    try { window.parent.postMessage({ source: 'deskcontrol', type, ...data }, origin); } catch {}
+  }
+}
 let kbdOpen = false;
 let kbdLastBlurAt = 0;
 
@@ -164,6 +197,14 @@ myPeerIdEl.textContent = formatPeerId(identity.peerId);
     }
   }
 })();
+
+if (urlJoin) {
+  remoteIdInput.value = formatPeerId(urlJoin.id);
+  if (urlJoin.share) {
+    remotePwInput.value = urlJoin.share;
+    unattendedChk.checked = false;
+  }
+}
 
 let ws = null;
 let relayOnline = false;
@@ -326,6 +367,10 @@ function handleRelayMessage(msg) {
       pendingAutoResume = null;
       startConnect(tid, true);
     }
+    if (urlJoin && !urlJoin.used && !session) {
+      urlJoin.used = true;
+      if (urlJoin.share) startConnect(urlJoin.id);
+    }
   } else if (msg.type === 'PeersStatus') {
     onlinePeers = new Set(msg.online);
     renderRecent();
@@ -448,6 +493,10 @@ function teardownSession(errorMsg) {
   chatDrawer.classList.add('hidden');
   chatDrawer.classList.remove('kbd-open');
   filesDrawer.classList.add('hidden');
+  shareDrawer.classList.add('hidden');
+  sharePill.classList.add('hidden');
+  shareBtn.textContent = '👥';
+  notifyEmbedder('disconnected', { reason: errorMsg || '' });
   if (totpChallengeForm) totpChallengeForm.classList.add('hidden');
   gestureHint.classList.add('hidden');
   hideKeyboard();
@@ -493,9 +542,9 @@ function handleSessionBytes(packet) {
       const pw = remotePwInput.value.trim();
       sendSession({
         type: 'AuthRequest',
-        mode: unattendedChk.checked ? 'Unattended' : 'Attended',
+        mode: looksLikeShareCode(pw) ? 'ShareJoin' : unattendedChk.checked ? 'Unattended' : 'Attended',
         password: pw.length ? pw : null,
-        clientName: STORAGE_UNATTENDED_NOTE,
+        clientName: clientDisplayName,
         requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: true },
         totpCode: null,
       });
@@ -521,7 +570,9 @@ function handleSessionMessage(msg) {
     const st = msg.status;
     if (st.type === 'WaitingHostConsent') {
       if (totpChallengeForm) totpChallengeForm.classList.add('hidden');
-      overlayStageEl.textContent = 'Waiting for host user to click Accept...';
+      overlayStageEl.textContent = looksLikeShareCode(remotePwInput.value)
+        ? 'Waiting for the session owner to let you in...'
+        : 'Waiting for host user to click Accept...';
     } else if (st.type === 'TotpRequired') {
       overlayStageEl.textContent = '2FA Verification Required';
       if (totpChallengeForm && totpChallengeInput) {
@@ -538,9 +589,16 @@ function handleSessionMessage(msg) {
       session.activeMonitor = primary ? primary.index : 0;
       sessionTitleEl.textContent = msg.hostName ? `${msg.hostName}` : formatPeerId(session.targetId);
       overlayStageEl.textContent = 'Waiting for first video frame...';
-      saveRecent(session.targetId, msg.hostName, session.peer?.fingerprint);
-      savePeerCreds(session.targetId, remotePwInput.value.trim(), unattendedChk.checked);
-      saveDeviceToCloud(session.targetId, msg.hostName || '', session.peer?.fingerprint || '');
+      session.isShareJoin = looksLikeShareCode(remotePwInput.value);
+      if (!session.isShareJoin) {
+        // Share codes are one-meeting invitations: never store them as credentials.
+        saveRecent(session.targetId, msg.hostName, session.peer?.fingerprint);
+        savePeerCreds(session.targetId, remotePwInput.value.trim(), unattendedChk.checked);
+        saveDeviceToCloud(session.targetId, msg.hostName || '', session.peer?.fingerprint || '');
+      } else {
+        session.permissions.allowInput = false; // until the owner hands over control
+      }
+      notifyEmbedder('connected', { peerId: session.targetId, shared: session.isShareJoin });
       maybeShowGestureHint();
       requestWakeLock();
       populateMonitors();
@@ -584,10 +642,200 @@ function handleSessionMessage(msg) {
     } else {
       toolsOutputEl.textContent = msg.text ? msg.text : '(No text detected on screen)';
     }
+  } else if (msg.type === 'ShareInfo') {
+    session.shareCode = msg.shareCode;
+    openShareDrawer();
+    notifyEmbedder('share-info', {
+      peerId: session.targetId,
+      shareCode: msg.shareCode,
+      inviteUrl: shareInviteUrl(session.targetId, msg.shareCode),
+    });
+  } else if (msg.type === 'ShareJoinRequest') {
+    openShareDrawer();
+    try { navigator.vibrate?.(80); } catch {}
+  } else if (msg.type === 'ShareState') {
+    applyShareState(msg);
   } else if (msg.type === 'Disconnect') {
     teardownSession(msg.reason || 'Disconnected by host');
   }
 }
+
+function shareInviteUrl(peerId, code) {
+  return `${location.origin}/?id=${peerId}&share=${encodeURIComponent(code)}`;
+}
+
+function isShareMember() {
+  return !!(session && session.share && session.share.you !== 0);
+}
+
+function applyShareState(st) {
+  if (!session) return;
+  if (!st.active) {
+    session.share = null;
+    session.shareCode = null;
+  } else {
+    session.share = st;
+    if (st.you !== 0) {
+      // Members may only send input while they hold control.
+      const had = session.permissions.allowInput;
+      session.permissions.allowInput = st.controller === st.you;
+      if (had && !session.permissions.allowInput) hideKeyboard();
+    }
+  }
+  updateSharePill();
+  if (!shareDrawer.classList.contains('hidden')) renderShareDrawer();
+  notifyEmbedder('share-state', { state: st });
+}
+
+function controllerName(st) {
+  if (st.controller == null) return st.ownerName;
+  if (st.controller === st.you) return 'You';
+  return st.members.find((m) => m.memberId === st.controller)?.name || 'Someone';
+}
+
+function updateSharePill() {
+  const st = session?.share;
+  if (!st) {
+    sharePill.classList.add('hidden');
+    shareBtn.textContent = '👥';
+    return;
+  }
+  if (st.you !== 0) {
+    sharePill.textContent = `Shared by ${st.ownerName} · ${controllerName(st)} ${st.controller === st.you ? 'have' : 'has'} control`;
+    sharePill.classList.remove('hidden');
+    shareBtn.textContent = st.controller === st.you ? '🖐✓' : '🖐';
+  } else {
+    const waiting = st.members.filter((m) => !m.admitted || m.wantsControl).length;
+    const inSession = st.members.filter((m) => m.admitted).length;
+    sharePill.textContent = `Sharing · ${inSession} watching`;
+    sharePill.classList.remove('hidden');
+    shareBtn.textContent = waiting ? `👥${waiting}` : '👥';
+  }
+}
+
+function openShareDrawer() {
+  chatDrawer.classList.add('hidden');
+  filesDrawer.classList.add('hidden');
+  shareDrawer.classList.remove('hidden');
+  renderShareDrawer();
+}
+
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function renderShareDrawer() {
+  if (!session) return;
+  const st = session.share;
+  if (st && st.you !== 0) {
+    // ── Member view ──
+    shareTitle.textContent = `Shared by ${st.ownerName}`;
+    const mine = st.controller === st.you;
+    const waiting = st.members.some((m) => m.memberId === st.you && m.wantsControl);
+    shareBody.innerHTML = `
+      <div class="share-label">Who has control</div>
+      <div class="share-row controls"><div class="who"><strong>${esc(controllerName(st))}</strong></div></div>
+      <div class="share-actions">
+        ${mine
+          ? '<button class="btn-ghost-sm" data-act="release">Release control</button>'
+          : waiting
+            ? '<button class="btn-ghost-sm" disabled>Waiting for control…</button>'
+            : '<button class="btn-primary-sm" data-act="request">Request control</button>'}
+      </div>
+      <div class="share-label">In the session</div>
+      <div class="share-row"><div class="who">${esc(st.ownerName)} <small>owner</small></div></div>
+      ${st.members.map((m) => `<div class="share-row"><div class="who">${esc(m.name)}${m.memberId === st.you ? ' <small>you</small>' : ''}</div></div>`).join('')}
+      <div class="share-note">Only ${esc(st.ownerName)} can end this session. Disconnect (✕) only takes you out.</div>`;
+    return;
+  }
+  // ── Owner view ──
+  shareTitle.textContent = 'Share session';
+  if (!st || !session.shareCode) {
+    shareBody.innerHTML = `
+      <div class="share-note">Let people in your meeting watch this computer, and hand them the keyboard and mouse when you choose.</div>
+      <div class="share-note">• You admit each person<br>• Only you can end the session<br>• Guests can't use clipboard, files or commands</div>
+      <div class="share-actions"><button class="btn-primary-sm" data-act="start">Start sharing</button></div>`;
+    return;
+  }
+  const pending = st.members.filter((m) => !m.admitted);
+  const inside = st.members.filter((m) => m.admitted);
+  shareBody.innerHTML = `
+    <div class="share-label">Share code</div>
+    <div class="share-code">${esc(session.shareCode)}</div>
+    <div class="share-actions">
+      <button class="btn-ghost-sm" data-act="copy-code">Copy ID + code</button>
+      <button class="btn-ghost-sm" data-act="copy-link">Copy invite link</button>
+    </div>
+    ${pending.length ? `<div class="share-label">Wants to join</div>` + pending.map((m) => `
+      <div class="share-row pending">
+        <div class="who">${esc(m.name)}<small>${esc(m.peerId)}</small></div>
+        <button class="btn-primary-sm" data-act="admit" data-id="${m.memberId}">Admit</button>
+        <button class="btn-ghost-sm" data-act="deny" data-id="${m.memberId}">Deny</button>
+      </div>`).join('') : ''}
+    <div class="share-label">In the session</div>
+    <div class="share-row ${st.controller == null ? 'controls' : ''}">
+      <div class="who"><strong>${esc(st.ownerName)}</strong><small>you · owner${st.controller == null ? ' · has control' : ''}</small></div>
+      ${st.controller != null ? '<button class="btn-ghost-sm" data-act="take-back">Take back control</button>' : ''}
+    </div>
+    ${inside.map((m) => `
+      <div class="share-row ${st.controller === m.memberId ? 'controls' : ''}">
+        <div class="who"><strong>${esc(m.name)}</strong>${m.wantsControl ? ' <span class="share-tag">wants control</span>' : ''}
+          <small>${m.role === 'Controller' ? 'can control' : 'viewer'}${st.controller === m.memberId ? ' · has control' : ''}</small></div>
+        ${st.controller !== m.memberId ? `<button class="btn-primary-sm" data-act="give" data-id="${m.memberId}">Give control</button>` : ''}
+        <button class="btn-ghost-sm" data-act="role" data-id="${m.memberId}" data-role="${m.role === 'Controller' ? 'Viewer' : 'Controller'}">${m.role === 'Controller' ? 'Make viewer' : 'Allow control'}</button>
+        <button class="btn-danger-sm" data-act="kick" data-id="${m.memberId}">Remove</button>
+      </div>`).join('')}
+    ${inside.length === 0 ? '<div class="share-note">Nobody has joined yet. Share the code or the invite link in your meeting.</div>' : ''}
+    <div class="share-actions"><button class="btn-danger-sm" data-act="stop">Stop sharing</button></div>`;
+}
+
+shareBtn.onclick = () => {
+  if (!session || !session.connected) return;
+  if (!shareDrawer.classList.contains('hidden')) {
+    shareDrawer.classList.add('hidden');
+  } else {
+    openShareDrawer();
+  }
+};
+closeShareBtn.onclick = () => shareDrawer.classList.add('hidden');
+shareBody.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn || !session) return;
+  const id = btn.dataset.id != null ? Number(btn.dataset.id) : null;
+  switch (btn.dataset.act) {
+    case 'start': sendSession({ type: 'ShareStart' }); break;
+    case 'stop': sendSession({ type: 'ShareStop' }); break;
+    case 'admit': sendSession({ type: 'ShareAdmit', memberId: id, admit: true }); break;
+    case 'deny': sendSession({ type: 'ShareAdmit', memberId: id, admit: false }); break;
+    case 'give': sendSession({ type: 'ShareGiveControl', memberId: id }); break;
+    case 'take-back': sendSession({ type: 'ShareGiveControl', memberId: null }); break;
+    case 'role': sendSession({ type: 'ShareSetRole', memberId: id, role: btn.dataset.role }); break;
+    case 'kick': sendSession({ type: 'ShareKick', memberId: id }); break;
+    case 'request': sendSession({ type: 'ShareRequestControl' }); break;
+    case 'release': sendSession({ type: 'ShareReleaseControl' }); break;
+    case 'copy-code':
+      try { await navigator.clipboard.writeText(`${formatPeerId(session.targetId)} ${session.shareCode}`); btn.textContent = 'Copied'; } catch {}
+      break;
+    case 'copy-link':
+      try { await navigator.clipboard.writeText(shareInviteUrl(session.targetId, session.shareCode)); btn.textContent = 'Copied'; } catch {}
+      break;
+  }
+});
+
+// Thak Meeting (embedding page) can ask this viewer to join a shared session.
+window.addEventListener('message', (e) => {
+  if (!EMBED_ORIGINS.includes(e.origin)) return;
+  const d = e.data || {};
+  if (d.target !== 'deskcontrol') return;
+  if (d.type === 'join' && /^\d{9}$/.test(String(d.id || '')) && looksLikeShareCode(d.share)) {
+    remoteIdInput.value = formatPeerId(Number(d.id));
+    remotePwInput.value = d.share;
+    unattendedChk.checked = false;
+    startConnect(Number(d.id));
+  } else if (d.type === 'start-share' && session?.connected && !isShareMember()) {
+    sendSession({ type: 'ShareStart' });
+  } else if (d.type === 'disconnect' && session) {
+    teardownSession();
+  }
+});
 
 function populateMonitors() {
   if (!session || session.monitors.length <= 1) {

@@ -456,6 +456,18 @@ pub struct ViewerSessionState {
     fullscreen: bool,
     scale_one_to_one: bool,
     quality_preset: QualityPreset,
+
+    // Shared session ("watch together")
+    share: Option<rdesk_core::protocol::ShareState>,
+    share_code: Option<String>,
+    show_share: bool,
+}
+
+impl ViewerSessionState {
+    /// This tab joined someone else's shared session (we are a member, not the owner).
+    fn is_share_member(&self) -> bool {
+        self.share.as_ref().map(|s| s.you != 0).unwrap_or(false)
+    }
 }
 
 pub struct PendingReconnect {
@@ -1031,6 +1043,9 @@ impl RdeskApp {
                             fullscreen: false,
                             scale_one_to_one: false,
                             quality_preset: self.config.quality_preset,
+                            share: None,
+                            share_code: None,
+                            show_share: false,
                         });
                         self.active_viewer_tab = Some(self.viewer_sessions.len() - 1);
                     }
@@ -1049,7 +1064,11 @@ impl RdeskApp {
                         vs.peer = Some(peer);
                         vs.transport = Some(transport);
                         vs.waiting_consent = true;
-                        vs.status_text = "Waiting for remote user to accept...".into();
+                        vs.status_text = if looks_like_share_code(&self.remote_password_input) {
+                            "Waiting for the session owner to let you in...".into()
+                        } else {
+                            "Waiting for remote user to accept...".into()
+                        };
                     }
                 }
                 ViewerEvent::Connected {
@@ -1162,6 +1181,33 @@ impl RdeskApp {
                                     vs.chat_unread += 1;
                                 }
                             }
+                            SessionMessage::ShareInfo { share_code } => {
+                                vs.share_code = Some(share_code);
+                                vs.show_share = true;
+                            }
+                            SessionMessage::ShareJoinRequest { .. } => {
+                                // Pending people show up in the next ShareState; make sure the owner sees it.
+                                vs.show_share = true;
+                            }
+                            SessionMessage::ShareState(st) => {
+                                if !st.active {
+                                    vs.share = None;
+                                    vs.share_code = None;
+                                } else {
+                                    if st.you != 0 {
+                                        // Members may only send input while they hold control.
+                                        let has_control = st.controller == Some(st.you);
+                                        if !has_control && !vs.view_only {
+                                            vs.mouse_buttons_down = 0;
+                                            vs.prev_ctrl = false;
+                                            vs.prev_alt = false;
+                                            vs.prev_shift = false;
+                                        }
+                                        vs.view_only = !has_control;
+                                    }
+                                    vs.share = Some(st);
+                                }
+                            }
                             SessionMessage::Audio(pkt) => {
                                 if vs.audio_enabled && vs.permissions.allow_audio {
                                     if let Some(player) = &vs.audio_player {
@@ -1270,7 +1316,9 @@ impl RdeskApp {
             self.active_viewer_tab = Some(idx);
             return;
         }
-        let mode = if self.use_unattended_auth {
+        let mode = if looks_like_share_code(&self.remote_password_input) {
+            AuthMode::ShareJoin
+        } else if self.use_unattended_auth {
             AuthMode::Unattended
         } else {
             AuthMode::Attended
@@ -3544,7 +3592,12 @@ impl RdeskApp {
                                 });
                         }
 
-                        if ui.checkbox(&mut vs.view_only, "View-Only").changed() {
+                        let is_member = vs.is_share_member();
+                        if ui
+                            .add_enabled(!is_member, egui::Checkbox::new(&mut vs.view_only, "View-Only"))
+                            .on_disabled_hover_text("The session owner decides who has control")
+                            .changed()
+                        {
                             if vs.view_only {
                                 vs.prev_ctrl = false;
                                 vs.prev_alt = false;
@@ -3767,6 +3820,56 @@ impl RdeskApp {
                             };
                             if ui.toggle_value(&mut vs.show_chat, chat_lbl).clicked() && vs.show_chat {
                                 vs.chat_unread = 0;
+                            }
+                        }
+                        if vs.connected {
+                            if let Some(st) = vs.share.clone().filter(|st| st.you != 0) {
+                                // Member: whose session, who controls, raise hand / hand back.
+                                let has_control = st.controller == Some(st.you);
+                                let holder = match st.controller {
+                                    Some(id) if id == st.you => "You have control".to_string(),
+                                    Some(id) => st
+                                        .members
+                                        .iter()
+                                        .find(|m| m.member_id == id)
+                                        .map(|m| format!("{} has control", m.name))
+                                        .unwrap_or_else(|| "Someone has control".into()),
+                                    None => format!("{} has control", st.owner_name),
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("Shared by {} · {holder}", st.owner_name))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(147, 197, 253)),
+                                );
+                                let me_waiting = st
+                                    .members
+                                    .iter()
+                                    .any(|m| m.member_id == st.you && m.wants_control);
+                                if let Some(sid) = vs.session_id {
+                                    if has_control {
+                                        if ui.button("Release control").clicked() {
+                                            self.net.send_viewer_message(sid, SessionMessage::ShareReleaseControl);
+                                        }
+                                    } else if me_waiting {
+                                        ui.add_enabled(false, egui::Button::new("Waiting for control…"));
+                                    } else if ui.button("Request control").clicked() {
+                                        self.net.send_viewer_message(sid, SessionMessage::ShareRequestControl);
+                                    }
+                                }
+                            } else {
+                                // Owner: open the share panel (badge = people waiting to join or for control).
+                                let waiting = vs
+                                    .share
+                                    .as_ref()
+                                    .map(|st| st.members.iter().filter(|m| !m.admitted || m.wants_control).count())
+                                    .unwrap_or(0);
+                                let label = match (&vs.share, waiting) {
+                                    (Some(_), n) if n > 0 => format!("Shared ({n})"),
+                                    (Some(st), _) => format!("Shared · {}", st.members.iter().filter(|m| m.admitted).count()),
+                                    (None, _) => "Share".into(),
+                                };
+                                ui.toggle_value(&mut vs.show_share, label)
+                                    .on_hover_text("Let others in your meeting watch or control this session");
                             }
                         }
 
@@ -4700,6 +4803,153 @@ impl RdeskApp {
             }
         }
 
+        // Shared-session panel (owner only)
+        if vs.show_share && vs.connected && !vs.is_share_member() {
+            let mut open = true;
+            let mut out: Vec<SessionMessage> = Vec::new();
+            let invite_link = vs.share_code.as_ref().map(|code| {
+                format!(
+                    "{}/?id={}&share={}",
+                    crate::audit::relay_ws_to_http_base(&self.config.relay_url).trim_end_matches('/'),
+                    vs.target_id.compact(),
+                    code
+                )
+            });
+            egui::Window::new("Share this session")
+                .id(egui::Id::new("viewer_share_window"))
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .default_width(380.0)
+                .default_pos(ctx.screen_rect().right_top() + egui::vec2(-410.0, 70.0))
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    match (&vs.share, &vs.share_code) {
+                        (Some(st), Some(code)) => {
+                            ui.label(egui::RichText::new("SHARE CODE").small().strong().weak());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(code).size(20.0).monospace().strong());
+                                if ui.button("Copy").clicked() {
+                                    ui.ctx().copy_text(format!("{} {}", vs.target_id, code));
+                                }
+                            });
+                            if let Some(link) = &invite_link {
+                                if ui.button("Copy invite link").on_hover_text(link).clicked() {
+                                    ui.ctx().copy_text(link.clone());
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new("People join with Remote ID + this code. You admit each one, and only you can end the session.")
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.add_space(6.0);
+                            ui.separator();
+
+                            let pending: Vec<_> = st.members.iter().filter(|m| !m.admitted).collect();
+                            if !pending.is_empty() {
+                                ui.label(egui::RichText::new("WANTS TO JOIN").small().strong().color(egui::Color32::from_rgb(251, 191, 36)));
+                                for m in pending {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{}  ·  {}", m.name, m.peer_id));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.button("Deny").clicked() {
+                                                out.push(SessionMessage::ShareAdmit { member_id: m.member_id, admit: false });
+                                            }
+                                            if ui
+                                                .add(egui::Button::new(egui::RichText::new("Admit").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(37, 99, 235)))
+                                                .clicked()
+                                            {
+                                                out.push(SessionMessage::ShareAdmit { member_id: m.member_id, admit: true });
+                                            }
+                                        });
+                                    });
+                                }
+                                ui.separator();
+                            }
+
+                            let in_control = st.controller;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("IN THE SESSION").small().strong().weak());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if in_control.is_some() && ui.button("Take back control").clicked() {
+                                        out.push(SessionMessage::ShareGiveControl { member_id: None });
+                                    }
+                                });
+                            });
+                            ui.label(format!(
+                                "{} (you, owner){}",
+                                st.owner_name,
+                                if in_control.is_none() { " · has control" } else { "" }
+                            ));
+                            for m in st.members.iter().filter(|m| m.admitted) {
+                                ui.horizontal(|ui| {
+                                    let mut name = egui::RichText::new(&m.name);
+                                    if in_control == Some(m.member_id) {
+                                        name = name.color(egui::Color32::from_rgb(52, 211, 153)).strong();
+                                    }
+                                    ui.label(name);
+                                    if m.wants_control {
+                                        ui.label(egui::RichText::new("wants control").small().color(egui::Color32::from_rgb(251, 191, 36)));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Remove").clicked() {
+                                            out.push(SessionMessage::ShareKick { member_id: m.member_id });
+                                        }
+                                        if in_control != Some(m.member_id) && ui.small_button("Give control").clicked() {
+                                            out.push(SessionMessage::ShareGiveControl { member_id: Some(m.member_id) });
+                                        }
+                                        let mut controller = m.role == rdesk_core::protocol::ShareRole::Controller;
+                                        if ui
+                                            .checkbox(&mut controller, "Can control")
+                                            .on_hover_text("Can take control without asking when nobody else has it")
+                                            .changed()
+                                        {
+                                            out.push(SessionMessage::ShareSetRole {
+                                                member_id: m.member_id,
+                                                role: if controller {
+                                                    rdesk_core::protocol::ShareRole::Controller
+                                                } else {
+                                                    rdesk_core::protocol::ShareRole::Viewer
+                                                },
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new("Stop sharing").color(egui::Color32::from_rgb(248, 113, 113))))
+                                .on_hover_text("Disconnects everyone you shared with; your own session stays")
+                                .clicked()
+                            {
+                                out.push(SessionMessage::ShareStop);
+                            }
+                        }
+                        _ => {
+                            ui.label("Let people in your meeting watch this computer, and hand them the keyboard and mouse when you choose.");
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("• You admit each person  • Only you can end the session  • Viewers can't use clipboard, files or commands").small().weak());
+                            ui.add_space(8.0);
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new("Start sharing").strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(37, 99, 235)))
+                                .clicked()
+                            {
+                                out.push(SessionMessage::ShareStart);
+                            }
+                        }
+                    }
+                });
+            if let Some(sid) = vs.session_id {
+                for m in out {
+                    self.net.send_viewer_message(sid, m);
+                }
+            }
+            if !open {
+                vs.show_share = false;
+            }
+        }
+
         if disconnect_clicked {
             self.pending_reconnect = None;
             if let Some(sid) = vs.session_id {
@@ -5030,6 +5280,12 @@ fn open_in_file_manager(path: &Path, reveal: bool) {
     if let Err(e) = res {
         tracing::warn!("could not open {}: {e}", path.display());
     }
+}
+
+/// True when the password field holds a shared-session code like `DC-7KQ2-M9XA-4HWT`.
+fn looks_like_share_code(raw: &str) -> bool {
+    let compact: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    compact.len() == 14 && compact[..2].eq_ignore_ascii_case("DC")
 }
 
 fn send_wol_packet(mac_str: &str) -> Result<(), String> {
