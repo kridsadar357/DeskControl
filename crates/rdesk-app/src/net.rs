@@ -1802,6 +1802,12 @@ async fn run_host_incoming_session(
                                 target_fps,
                             });
                         }
+                        Ok(SessionMessage::Input(ev)) => {
+                            worker.send(crate::host_session::HostWorkerCmd::InjectInput(ev));
+                        }
+                        Ok(SessionMessage::SendCtrlAltDel) => {
+                            worker.send(crate::host_session::HostWorkerCmd::SendCtrlAltDel);
+                        }
                         Ok(SessionMessage::Disconnect { reason }) => {
                             end_reason = reason;
                             break;

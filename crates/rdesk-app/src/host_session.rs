@@ -2,11 +2,12 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use rdesk_core::config::{AppConfig, QualityPreset};
-use rdesk_core::protocol::{MonitorInfo, SessionMessage, SessionPermissions, VideoFramePacket};
+use rdesk_core::protocol::{InputEvent, MonitorInfo, SessionMessage, SessionPermissions, VideoFramePacket};
 use tokio::sync::mpsc;
 
 use crate::capture::{enumerate_monitors, CaptureResult, ScreenCapturer};
 use crate::codec::VideoEncoder;
+use crate::input::{trigger_ctrl_alt_del, InputInjector};
 
 pub enum HostWorkerCmd {
     SelectMonitor(u32),
@@ -17,6 +18,8 @@ pub enum HostWorkerCmd {
         target_bitrate_kbps: u32,
         target_fps: u32,
     },
+    InjectInput(InputEvent),
+    SendCtrlAltDel,
     Stop,
 }
 
@@ -27,17 +30,79 @@ pub struct HostSessionWorker {
 impl HostSessionWorker {
     pub fn start(
         cfg: AppConfig,
-        _permissions: SessionPermissions,
+        permissions: SessionPermissions,
         outbound_tx: mpsc::Sender<SessionMessage>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<HostWorkerCmd>();
+        let (input_tx, input_rx) = std_mpsc::channel::<HostWorkerCmd>();
+        let tx_clone = cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("rdesk-host-input".into())
+            .spawn(move || {
+                let mut injector = InputInjector::default();
+                let mut monitors = enumerate_monitors();
+                while let Ok(cmd) = input_rx.recv() {
+                    match cmd {
+                        HostWorkerCmd::InjectInput(ev) => {
+                            if permissions.allow_input {
+                                injector.inject(&ev, &monitors);
+                            }
+                        }
+                        HostWorkerCmd::SendCtrlAltDel => {
+                            if permissions.allow_input {
+                                if let Err(e) = trigger_ctrl_alt_del() {
+                                    tracing::warn!("SendSAS failed (requires service/elevated SAS policy): {e:#}");
+                                }
+                            }
+                        }
+                        HostWorkerCmd::SelectMonitor(_) => {
+                            monitors = enumerate_monitors();
+                        }
+                        HostWorkerCmd::Stop => {
+                            injector.release_all_keys();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .expect("spawn input thread");
+
+        let _ = tx_clone;
+        let (bridge_tx, bridge_rx) = std_mpsc::channel::<HostWorkerCmd>();
+        let stream_tx = cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("rdesk-host-cmd-router".into())
+            .spawn(move || {
+                while let Ok(cmd) = bridge_rx.recv() {
+                    match cmd {
+                        HostWorkerCmd::InjectInput(_) | HostWorkerCmd::SendCtrlAltDel => {
+                            let _ = input_tx.send(cmd);
+                        }
+                        HostWorkerCmd::SelectMonitor(idx) => {
+                            let _ = input_tx.send(HostWorkerCmd::SelectMonitor(idx));
+                            let _ = stream_tx.send(HostWorkerCmd::SelectMonitor(idx));
+                        }
+                        HostWorkerCmd::Stop => {
+                            let _ = input_tx.send(HostWorkerCmd::Stop);
+                            let _ = stream_tx.send(HostWorkerCmd::Stop);
+                            break;
+                        }
+                        other => {
+                            let _ = stream_tx.send(other);
+                        }
+                    }
+                }
+            })
+            .expect("spawn cmd router thread");
+
         std::thread::Builder::new()
             .name("rdesk-host-stream".into())
             .spawn(move || {
                 run_capture_encode_loop(cfg, outbound_tx, cmd_rx);
             })
             .expect("spawn capture thread");
-        Self { cmd_tx }
+        Self { cmd_tx: bridge_tx }
     }
 
     pub fn send(&self, cmd: HostWorkerCmd) {
@@ -128,6 +193,7 @@ fn run_capture_encode_loop(
                         enc.update_rate(cur_fps, cur_kbps);
                     }
                 }
+                HostWorkerCmd::InjectInput(_) | HostWorkerCmd::SendCtrlAltDel => {}
             }
         }
 

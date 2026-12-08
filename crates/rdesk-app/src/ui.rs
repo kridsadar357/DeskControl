@@ -7,11 +7,13 @@ use eframe::egui;
 use rdesk_core::config::{save_config, AppConfig, QualityPreset};
 use rdesk_core::crypto::{generate_otp, hash_password, IdentityKeys, VerifiedPeerInfo};
 use rdesk_core::protocol::{
-    AuthMode, MonitorInfo, PeerId, SessionMessage, SessionPermissions, VideoFramePacket,
+    AuthMode, InputEvent, MonitorInfo, MouseButtonKind, PeerId, SessionMessage, SessionPermissions,
+    VideoFramePacket,
 };
 use tokio::sync::mpsc;
 
 use crate::codec::{DecodedRgbaFrame, VideoDecoder};
+use crate::input::{egui_key_to_vk, filter_printable_text, is_non_text_key};
 use crate::net::{
     ActiveHostSessionInfo, ConsentDecision, HostEvent, NetworkEngineHandle, PendingConsentRequest,
     RelayStatus, TransportKind, ViewerEvent,
@@ -82,6 +84,15 @@ pub struct ViewerSessionState {
     stats_window_start: Instant,
     current_fps: f32,
     current_kbps: u32,
+
+    // M3 input state
+    last_mouse_sent: Instant,
+    last_mouse_pos: Option<[f32; 2]>,
+    mouse_buttons_down: u8,
+    prev_ctrl: bool,
+    prev_alt: bool,
+    prev_shift: bool,
+    sticky_win: bool,
 }
 
 pub struct RdeskApp {
@@ -226,6 +237,13 @@ impl RdeskApp {
                         stats_window_start: Instant::now(),
                         current_fps: 0.0,
                         current_kbps: 0,
+                        last_mouse_sent: Instant::now(),
+                        last_mouse_pos: None,
+                        mouse_buttons_down: 0,
+                        prev_ctrl: false,
+                        prev_alt: false,
+                        prev_shift: false,
+                        sticky_win: false,
                     });
                 }
                 ViewerEvent::WaitingHostConsent {
@@ -263,6 +281,7 @@ impl RdeskApp {
                         vs.waiting_consent = false;
                         vs.connected = true;
                         vs.permissions = permissions;
+                        vs.view_only = !permissions.allow_input;
                         vs.active_monitor = monitors
                             .iter()
                             .find(|m| m.is_primary)
@@ -943,7 +962,57 @@ impl RdeskApp {
                                 });
                         }
 
-                        ui.checkbox(&mut vs.view_only, "View-Only");
+                        if ui.checkbox(&mut vs.view_only, "View-Only").changed() {
+                            if vs.view_only {
+                                vs.prev_ctrl = false;
+                                vs.prev_alt = false;
+                                vs.prev_shift = false;
+                                vs.sticky_win = false;
+                                vs.mouse_buttons_down = 0;
+                                if let Some(sid) = vs.session_id {
+                                    self.net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::Input(InputEvent::ReleaseAllModifiers),
+                                    );
+                                }
+                            }
+                        }
+                        if !vs.view_only && vs.permissions.allow_input && vs.connected {
+                            if ui.button("Win").on_hover_text("Send Windows key").clicked() {
+                                if let Some(sid) = vs.session_id {
+                                    self.net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::Input(InputEvent::Key {
+                                            vk: 0x5B,
+                                            scan_code: 0,
+                                            extended: true,
+                                            pressed: true,
+                                        }),
+                                    );
+                                    self.net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::Input(InputEvent::Key {
+                                            vk: 0x5B,
+                                            scan_code: 0,
+                                            extended: true,
+                                            pressed: false,
+                                        }),
+                                    );
+                                }
+                            }
+                            ui.toggle_value(&mut vs.sticky_win, "Win+")
+                                .on_hover_text("Hold Win for next key (e.g. Win+R, Win+Space)");
+                            if ui
+                                .button("Ctrl+Alt+Del")
+                                .on_hover_text("Request Secure Attention Sequence (requires service/SAS policy)")
+                                .clicked()
+                            {
+                                if let Some(sid) = vs.session_id {
+                                    self.net
+                                        .send_viewer_message(sid, SessionMessage::SendCtrlAltDel);
+                                }
+                            }
+                        }
                         ui.checkbox(&mut vs.toolbar_pinned, "Pin");
 
                         ui.with_layout(
@@ -985,10 +1054,303 @@ impl RdeskApp {
                     let pad_y = ((avail.y - draw_size.y) * 0.5).max(0.0);
                     let top_left = ui.min_rect().min + egui::vec2(pad_x, pad_y);
                     let rect = egui::Rect::from_min_size(top_left, draw_size);
-                    ui.put(
+                    let canvas_resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    ui.painter().image(
+                        tex.id(),
                         rect,
-                        egui::Image::from_texture((tex.id(), draw_size)),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
                     );
+
+                    if canvas_resp.clicked() || canvas_resp.drag_started() || canvas_resp.secondary_clicked() {
+                        canvas_resp.request_focus();
+                    }
+
+                    let allow_remote_ctrl = vs.connected && !vs.view_only && vs.permissions.allow_input;
+                    if allow_remote_ctrl && canvas_resp.has_focus() {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                canvas_resp.id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            );
+                        });
+                    }
+
+                    if allow_remote_ctrl {
+                        if let Some(sid) = vs.session_id {
+                            let events = ctx.input(|i| i.events.clone());
+                            let mods = ctx.input(|i| i.modifiers);
+                            let focused = ctx.input(|i| i.focused);
+
+                            if !focused && (vs.prev_ctrl || vs.prev_alt || vs.prev_shift) {
+                                vs.prev_ctrl = false;
+                                vs.prev_alt = false;
+                                vs.prev_shift = false;
+                                self.net.send_viewer_message(
+                                    sid,
+                                    SessionMessage::Input(InputEvent::ReleaseAllModifiers),
+                                );
+                            }
+
+                            // Sync Ctrl/Alt/Shift transitions before key events
+                            let sync_mod = |prev: &mut bool, cur: bool, vk: u16| {
+                                if *prev != cur {
+                                    *prev = cur;
+                                    self.net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::Input(InputEvent::Key {
+                                            vk,
+                                            scan_code: 0,
+                                            extended: false,
+                                            pressed: cur,
+                                        }),
+                                    );
+                                }
+                            };
+                            sync_mod(&mut vs.prev_ctrl, mods.ctrl, 0x11);
+                            sync_mod(&mut vs.prev_alt, mods.alt, 0x12);
+                            sync_mod(&mut vs.prev_shift, mods.shift, 0x10);
+
+                            let norm_in_rect = |pos: egui::Pos2| -> [f32; 2] {
+                                [
+                                    ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0),
+                                    ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0),
+                                ]
+                            };
+
+                            for ev in events {
+                                match ev {
+                                    egui::Event::PointerMoved(pos) => {
+                                        if rect.contains(pos)
+                                            && vs.last_mouse_sent.elapsed() >= Duration::from_millis(8)
+                                        {
+                                            let [xn, yn] = norm_in_rect(pos);
+                                            let moved_enough = vs
+                                                .last_mouse_pos
+                                                .map(|[px, py]| {
+                                                    (px - xn).abs() > 0.0004 || (py - yn).abs() > 0.0004
+                                                })
+                                                .unwrap_or(true);
+                                            if moved_enough {
+                                                vs.last_mouse_pos = Some([xn, yn]);
+                                                vs.last_mouse_sent = Instant::now();
+                                                self.net.send_viewer_message(
+                                                    sid,
+                                                    SessionMessage::Input(InputEvent::MouseMove {
+                                                        x_norm: xn,
+                                                        y_norm: yn,
+                                                        monitor_index: vs.active_monitor,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    egui::Event::PointerButton {
+                                        pos,
+                                        button,
+                                        pressed,
+                                        ..
+                                    } => {
+                                        let btn_bit = match button {
+                                            egui::PointerButton::Primary => 1u8 << 0,
+                                            egui::PointerButton::Secondary => 1u8 << 1,
+                                            egui::PointerButton::Middle => 1u8 << 2,
+                                            egui::PointerButton::Extra1 => 1u8 << 3,
+                                            egui::PointerButton::Extra2 => 1u8 << 4,
+                                        };
+                                        let should_send = if pressed {
+                                            if rect.contains(pos) {
+                                                vs.mouse_buttons_down |= btn_bit;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else if (vs.mouse_buttons_down & btn_bit) != 0 {
+                                            vs.mouse_buttons_down &= !btn_bit;
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        if should_send {
+                                            let [xn, yn] = norm_in_rect(pos);
+                                            let kind = match button {
+                                                egui::PointerButton::Primary => MouseButtonKind::Left,
+                                                egui::PointerButton::Secondary => MouseButtonKind::Right,
+                                                egui::PointerButton::Middle => MouseButtonKind::Middle,
+                                                egui::PointerButton::Extra1 => MouseButtonKind::X1,
+                                                egui::PointerButton::Extra2 => MouseButtonKind::X2,
+                                            };
+                                            self.net.send_viewer_message(
+                                                sid,
+                                                SessionMessage::Input(InputEvent::MouseButton {
+                                                    button: kind,
+                                                    pressed,
+                                                    x_norm: xn,
+                                                    y_norm: yn,
+                                                    monitor_index: vs.active_monitor,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    egui::Event::MouseWheel { unit, delta, .. } => {
+                                        if canvas_resp.hovered() {
+                                            let scale_w = match unit {
+                                                egui::MouseWheelUnit::Line => 120.0,
+                                                egui::MouseWheelUnit::Page => 360.0,
+                                                egui::MouseWheelUnit::Point => 2.5,
+                                            };
+                                            let dx = (delta.x * scale_w).round() as i32;
+                                            let dy = (delta.y * scale_w).round() as i32;
+                                            if dx != 0 || dy != 0 {
+                                                self.net.send_viewer_message(
+                                                    sid,
+                                                    SessionMessage::Input(InputEvent::MouseWheel {
+                                                        delta_x: dx,
+                                                        delta_y: dy,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    egui::Event::Copy => {
+                                        if canvas_resp.has_focus() {
+                                            self.net.send_viewer_message(
+                                                sid,
+                                                SessionMessage::Input(InputEvent::Key {
+                                                    vk: 0x43,
+                                                    scan_code: 0,
+                                                    extended: false,
+                                                    pressed: true,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    egui::Event::Cut => {
+                                        if canvas_resp.has_focus() {
+                                            self.net.send_viewer_message(
+                                                sid,
+                                                SessionMessage::Input(InputEvent::Key {
+                                                    vk: 0x58,
+                                                    scan_code: 0,
+                                                    extended: false,
+                                                    pressed: true,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    egui::Event::Paste(_) => {
+                                        if canvas_resp.has_focus() {
+                                            self.net.send_viewer_message(
+                                                sid,
+                                                SessionMessage::Input(InputEvent::Key {
+                                                    vk: 0x56,
+                                                    scan_code: 0,
+                                                    extended: false,
+                                                    pressed: true,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    egui::Event::Key {
+                                        key,
+                                        pressed,
+                                        modifiers,
+                                        ..
+                                    } => {
+                                        if canvas_resp.has_focus() {
+                                            let shortcut_held =
+                                                modifiers.ctrl || modifiers.alt || vs.sticky_win;
+                                            if shortcut_held || is_non_text_key(key) {
+                                                if let Some((vk, extended)) = egui_key_to_vk(key) {
+                                                    if vs.sticky_win && pressed {
+                                                        self.net.send_viewer_message(
+                                                            sid,
+                                                            SessionMessage::Input(InputEvent::Key {
+                                                                vk: 0x5B,
+                                                                scan_code: 0,
+                                                                extended: true,
+                                                                pressed: true,
+                                                            }),
+                                                        );
+                                                        self.net.send_viewer_message(
+                                                            sid,
+                                                            SessionMessage::Input(InputEvent::Key {
+                                                                vk,
+                                                                scan_code: 0,
+                                                                extended,
+                                                                pressed: true,
+                                                            }),
+                                                        );
+                                                        self.net.send_viewer_message(
+                                                            sid,
+                                                            SessionMessage::Input(InputEvent::Key {
+                                                                vk,
+                                                                scan_code: 0,
+                                                                extended,
+                                                                pressed: false,
+                                                            }),
+                                                        );
+                                                        self.net.send_viewer_message(
+                                                            sid,
+                                                            SessionMessage::Input(InputEvent::Key {
+                                                                vk: 0x5B,
+                                                                scan_code: 0,
+                                                                extended: true,
+                                                                pressed: false,
+                                                            }),
+                                                        );
+                                                        vs.sticky_win = false;
+                                                    } else {
+                                                        self.net.send_viewer_message(
+                                                            sid,
+                                                            SessionMessage::Input(InputEvent::Key {
+                                                                vk,
+                                                                scan_code: 0,
+                                                                extended,
+                                                                pressed,
+                                                            }),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    egui::Event::Text(txt) => {
+                                        if canvas_resp.has_focus()
+                                            && !mods.ctrl
+                                            && !mods.alt
+                                            && !vs.sticky_win
+                                        {
+                                            let clean = filter_printable_text(&txt);
+                                            if !clean.is_empty() {
+                                                self.net.send_viewer_message(
+                                                    sid,
+                                                    SessionMessage::Input(InputEvent::UnicodeText {
+                                                        text: clean,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    egui::Event::WindowFocused(false) => {
+                                        vs.prev_ctrl = false;
+                                        vs.prev_alt = false;
+                                        vs.prev_shift = false;
+                                        self.net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::Input(InputEvent::ReleaseAllModifiers),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {

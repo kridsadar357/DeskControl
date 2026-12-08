@@ -1,6 +1,7 @@
 mod capture;
 mod codec;
 mod host_session;
+mod input;
 mod net;
 mod ui;
 
