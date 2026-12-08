@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0d1117" />
+  <meta name="theme-color" content="#0b0f17" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="DeskControl" />
@@ -20,8 +20,11 @@
       <div class="brand">
         <img src="/icon-192.png" alt="DeskControl" class="brand-logo" />
         <div>
-          <h1>DeskControl <span class="badge-tag">Mobile PWA</span></h1>
-          <p class="subtitle">End-to-End Encrypted Remote Desktop</p>
+          <div class="brand-title-row">
+            <h1>DeskControl</h1>
+            <span class="badge-tag">PWA</span>
+          </div>
+          <p class="subtitle">E2E Encrypted Remote Desktop</p>
         </div>
       </div>
       <div id="relay-pill" class="status-pill connecting">
@@ -30,13 +33,21 @@
       </div>
     </header>
 
-    <section class="card">
-      <div class="card-label">CONNECT TO REMOTE PC</div>
+    <section class="card hero-card">
+      <div class="card-head-row">
+        <span class="card-label">CONNECT TO REMOTE PC</span>
+        <span class="device-chip">ID: <code id="my-peer-id">---</code></span>
+      </div>
       <form id="connect-form" class="connect-form">
-        <input id="remote-id" type="tel" inputmode="numeric" placeholder="Remote ID (e.g. 862 602 537)" autocomplete="off" required />
+        <div class="input-group">
+          <input id="remote-id" type="tel" inputmode="numeric" placeholder="000 000 000" autocomplete="off" required />
+        </div>
         <div class="pw-row">
-          <input id="remote-pw" type="password" placeholder="Password (OTP or Unattended)" autocomplete="current-password" />
-          <label class="check-label">
+          <div class="pw-wrap">
+            <input id="remote-pw" type="password" placeholder="Password (OTP or Unattended)" autocomplete="current-password" />
+            <button id="toggle-pw-btn" type="button" class="eye-btn" aria-label="Show password">Show</button>
+          </div>
+          <label class="switch-chip">
             <input id="unattended-chk" type="checkbox" />
             <span>Unattended</span>
           </label>
@@ -44,12 +55,11 @@
         <button id="connect-btn" type="submit" class="btn-primary">Connect</button>
       </form>
       <p id="connect-error" class="error-text hidden"></p>
-      <p class="hint-text">Your Mobile ID: <code id="my-peer-id">---</code></p>
     </section>
 
     <section class="card">
       <div class="recent-header">
-        <div class="card-label">RECENT CONNECTIONS</div>
+        <span class="card-label">RECENT CONNECTIONS</span>
         <button id="refresh-presence-btn" type="button" class="btn-ghost-sm">Refresh</button>
       </div>
       <div id="recent-list" class="recent-list">
@@ -58,35 +68,12 @@
     </section>
 
     <footer class="home-footer">
-      <span>Tip: In Safari/Chrome, tap <strong>Share → Add to Home Screen</strong> to install as an app.</span>
+      <span>Install as App: <strong>Share → Add to Home Screen</strong> (iOS) or <strong>Install</strong> (Chrome)</span>
     </footer>
   </main>
 
-  <!-- Active Remote Session View -->
+  <!-- Active Remote Session View (Full-Bleed) -->
   <section id="viewer-view" class="viewer-view hidden">
-    <header id="viewer-toolbar" class="viewer-toolbar">
-      <div class="tb-left">
-        <strong id="session-title">Connecting...</strong>
-        <span id="session-stats" class="pill-mini">-- fps</span>
-        <span id="session-sas" class="pill-mini sas hidden">SAS ---</span>
-      </div>
-      <div class="tb-right">
-        <select id="monitor-select" class="tb-select hidden"></select>
-        <select id="quality-select" class="tb-select" title="Stream Quality">
-          <option value="Auto" selected>Q: Auto</option>
-          <option value="High">Q: High</option>
-          <option value="Balanced">Q: Balanced</option>
-          <option value="LowBandwidth">Q: Low</option>
-        </select>
-        <button id="zoom-reset-btn" type="button" class="tb-btn hidden">1x</button>
-        <button id="mode-btn" type="button" class="tb-btn">Touchpad</button>
-        <button id="kbd-btn" type="button" class="tb-btn">Keyboard</button>
-        <button id="files-btn" type="button" class="tb-btn">Files</button>
-        <button id="chat-btn" type="button" class="tb-btn">Chat</button>
-        <button id="disconnect-btn" type="button" class="tb-btn danger">Disconnect</button>
-      </div>
-    </header>
-
     <div id="canvas-wrap" class="canvas-wrap">
       <canvas id="remote-canvas"></canvas>
       <div id="connecting-overlay" class="connecting-overlay">
@@ -100,15 +87,62 @@
       </div>
     </div>
 
-    <!-- Bottom Mobile Quick Keys Bar -->
-    <div id="mobile-keys-bar" class="mobile-keys-bar">
+    <!-- Sleek Single-Row Floating Top Pill -->
+    <header id="viewer-toolbar" class="viewer-toolbar">
+      <div class="tb-left">
+        <span class="live-dot"></span>
+        <strong id="session-title" class="tb-title">TARDEV</strong>
+        <span id="session-stats" class="pill-mini">--</span>
+      </div>
+      <div class="tb-right">
+        <button id="zoom-reset-btn" type="button" class="tb-icon-btn accent hidden">1x</button>
+        <button id="kbd-btn" type="button" class="tb-icon-btn" title="Keyboard">⌨</button>
+        <button id="keys-toggle-btn" type="button" class="tb-icon-btn" title="Special Keys">⌘</button>
+        <button id="files-btn" type="button" class="tb-icon-btn" title="Files">📁</button>
+        <button id="chat-btn" type="button" class="tb-icon-btn" title="Chat">💬</button>
+        <button id="more-btn" type="button" class="tb-icon-btn" title="Options">⋯</button>
+        <button id="hide-bar-btn" type="button" class="tb-icon-btn" title="Hide bar">▲</button>
+        <button id="disconnect-btn" type="button" class="tb-icon-btn danger" title="Disconnect">✕</button>
+      </div>
+    </header>
+
+    <!-- Floating Reveal Pill when top bar is hidden -->
+    <button id="show-bar-btn" type="button" class="show-bar-pill hidden">DeskControl · Menu</button>
+
+    <!-- Options Popover (Quality, Touchpad/Direct, Monitor, SAS) -->
+    <div id="more-popover" class="more-popover hidden">
+      <div class="pop-row">
+        <span class="pop-label">Security SAS</span>
+        <code id="session-sas" class="pop-code">---</code>
+      </div>
+      <div class="pop-row">
+        <span class="pop-label">Input Mode</span>
+        <button id="mode-btn" type="button" class="btn-ghost-sm">Touchpad</button>
+      </div>
+      <div class="pop-row">
+        <span class="pop-label">Quality</span>
+        <select id="quality-select" class="tb-select">
+          <option value="Auto" selected>Auto</option>
+          <option value="High">High</option>
+          <option value="Balanced">Balanced</option>
+          <option value="LowBandwidth">Low</option>
+        </select>
+      </div>
+      <div id="monitor-row" class="pop-row hidden">
+        <span class="pop-label">Monitor</span>
+        <select id="monitor-select" class="tb-select"></select>
+      </div>
+    </div>
+
+    <!-- Collapsible Floating Bottom Quick Keys Pill -->
+    <div id="mobile-keys-bar" class="mobile-keys-bar hidden">
       <button type="button" class="key-chip" data-vk="0x5B" data-ext="1">Win</button>
       <button type="button" class="key-chip" data-vk="0x1B">Esc</button>
       <button type="button" class="key-chip" data-vk="0x09">Tab</button>
       <button type="button" class="key-chip" data-vk="0x0D">Enter</button>
       <button type="button" class="key-chip" data-vk="0x08">Bksp</button>
-      <button type="button" class="key-chip" id="cad-btn">Ctrl+Alt+Del</button>
       <button type="button" class="key-chip" id="right-click-btn">R-Click</button>
+      <button type="button" class="key-chip danger-chip" id="cad-btn">Ctrl+Alt+Del</button>
     </div>
 
     <!-- Hidden input for native iOS/Android Thai & English keyboard -->

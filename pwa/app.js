@@ -46,10 +46,19 @@ const sessionTitleEl = document.getElementById('session-title');
 const sessionStatsEl = document.getElementById('session-stats');
 const sessionSasEl = document.getElementById('session-sas');
 const monitorSelect = document.getElementById('monitor-select');
+const monitorRow = document.getElementById('monitor-row');
 const qualitySelect = document.getElementById('quality-select');
 const zoomResetBtn = document.getElementById('zoom-reset-btn');
 const modeBtn = document.getElementById('mode-btn');
 const kbdBtn = document.getElementById('kbd-btn');
+const keysToggleBtn = document.getElementById('keys-toggle-btn');
+const mobileKeysBar = document.getElementById('mobile-keys-bar');
+const viewerToolbar = document.getElementById('viewer-toolbar');
+const hideBarBtn = document.getElementById('hide-bar-btn');
+const showBarBtn = document.getElementById('show-bar-btn');
+const moreBtn = document.getElementById('more-btn');
+const morePopover = document.getElementById('more-popover');
+const togglePwBtn = document.getElementById('toggle-pw-btn');
 const filesBtn = document.getElementById('files-btn');
 const chatBtn = document.getElementById('chat-btn');
 const disconnectBtn = document.getElementById('disconnect-btn');
@@ -291,8 +300,8 @@ function startConnect(targetId) {
   overlayStageEl.textContent = 'Contacting peer via relay...';
   overlaySasEl.classList.add('hidden');
   sessionTitleEl.textContent = formatPeerId(targetId);
-  sessionSasEl.classList.add('hidden');
-  monitorSelect.classList.add('hidden');
+  sessionSasEl.textContent = '---';
+  monitorRow.classList.add('hidden');
   chatMessagesEl.innerHTML = '';
 
   sendRelay({
@@ -319,6 +328,10 @@ function teardownSession(errorMsg) {
   session = null;
   canvas.style.transform = '';
   zoomResetBtn.classList.add('hidden');
+  morePopover.classList.add('hidden');
+  mobileKeysBar.classList.add('hidden');
+  viewerToolbar.classList.remove('hidden');
+  showBarBtn.classList.add('hidden');
   viewerView.classList.add('hidden');
   homeView.classList.remove('hidden');
   chatDrawer.classList.add('hidden');
@@ -357,8 +370,7 @@ function handleSessionBytes(packet) {
 
       overlaySasEl.textContent = `E2E SAS: ${peer.sessionSas} · FP: ${peer.fingerprint}`;
       overlaySasEl.classList.remove('hidden');
-      sessionSasEl.textContent = `SAS ${peer.sessionSas}`;
-      sessionSasEl.classList.remove('hidden');
+      sessionSasEl.textContent = peer.sessionSas;
       overlayStageEl.textContent = 'Authenticating...';
 
       const pw = remotePwInput.value.trim();
@@ -422,7 +434,7 @@ function handleSessionMessage(msg) {
     appendChatBubble(msg.chat, false);
     if (chatDrawer.classList.contains('hidden')) {
       session.unreadChat++;
-      chatBtn.textContent = `Chat (${session.unreadChat})`;
+      chatBtn.textContent = `💬${session.unreadChat}`;
     }
   } else if (msg.type === 'File') {
     handleFileMessage(msg.file);
@@ -433,7 +445,7 @@ function handleSessionMessage(msg) {
 
 function populateMonitors() {
   if (!session || session.monitors.length <= 1) {
-    monitorSelect.classList.add('hidden');
+    monitorRow.classList.add('hidden');
     return;
   }
   monitorSelect.innerHTML = '';
@@ -444,7 +456,7 @@ function populateMonitors() {
     if (m.index === session.activeMonitor) opt.selected = true;
     monitorSelect.appendChild(opt);
   }
-  monitorSelect.classList.remove('hidden');
+  monitorRow.classList.remove('hidden');
 }
 
 // ---------------- WebCodecs H.264 Annex-B Decoder ----------------
@@ -495,8 +507,8 @@ function initVideoDecoder() {
       const elapsed = performance.now() - session.fpsWindowStart;
       if (elapsed >= 1000) {
         const fps = Math.round((session.frameCount * 1000) / elapsed);
-        const rtt = session.lastRtt != null ? `${session.lastRtt}ms · ` : '';
-        sessionStatsEl.textContent = `${rtt}${fps} fps`;
+        const rtt = session.lastRtt != null ? `${session.lastRtt}ms` : '--';
+        sessionStatsEl.textContent = `${rtt} · ${fps}fps`;
         session.frameCount = 0;
         session.fpsWindowStart = performance.now();
       }
@@ -723,6 +735,34 @@ refreshPresenceBtn.onclick = checkRecentPresence;
 cancelConnectBtn.onclick = () => teardownSession(null);
 disconnectBtn.onclick = () => teardownSession(null);
 
+togglePwBtn.onclick = () => {
+  const isPw = remotePwInput.type === 'password';
+  remotePwInput.type = isPw ? 'text' : 'password';
+  togglePwBtn.textContent = isPw ? 'Hide' : 'Show';
+};
+
+moreBtn.onclick = () => {
+  morePopover.classList.toggle('hidden');
+  moreBtn.classList.toggle('active', !morePopover.classList.contains('hidden'));
+};
+
+keysToggleBtn.onclick = () => {
+  mobileKeysBar.classList.toggle('hidden');
+  keysToggleBtn.classList.toggle('active', !mobileKeysBar.classList.contains('hidden'));
+};
+
+hideBarBtn.onclick = () => {
+  viewerToolbar.classList.add('hidden');
+  morePopover.classList.add('hidden');
+  moreBtn.classList.remove('active');
+  showBarBtn.classList.remove('hidden');
+};
+
+showBarBtn.onclick = () => {
+  showBarBtn.classList.add('hidden');
+  viewerToolbar.classList.remove('hidden');
+};
+
 modeBtn.onclick = () => {
   if (!session) return;
   session.touchpadMode = !session.touchpadMode;
@@ -927,10 +967,16 @@ chatBtn.onclick = () => {
   chatDrawer.classList.toggle('hidden');
   if (!chatDrawer.classList.contains('hidden') && session) {
     session.unreadChat = 0;
-    chatBtn.textContent = 'Chat';
+    chatBtn.textContent = '💬';
+    chatBtn.classList.add('active');
+  } else {
+    chatBtn.classList.remove('active');
   }
 };
-closeChatBtn.onclick = () => chatDrawer.classList.add('hidden');
+closeChatBtn.onclick = () => {
+  chatDrawer.classList.add('hidden');
+  chatBtn.classList.remove('active');
+};
 
 chatForm.onsubmit = (e) => {
   e.preventDefault();
