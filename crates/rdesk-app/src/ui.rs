@@ -20,10 +20,137 @@ use crate::files::{
 };
 use crate::input::{egui_key_to_vk, filter_printable_text, is_non_text_key};
 use crate::service::{is_service_installed_and_running, launch_elevated_service_action};
+use crate::updater::{check_for_updates, UpdateCheckResult, UpdateInfo, CURRENT_VERSION};
 use crate::net::{
     ActiveHostSessionInfo, ConsentDecision, HostEvent, NetworkEngineHandle, PendingConsentRequest,
     RelayStatus, TransportKind, ViewerEvent,
 };
+
+pub fn configure_fonts_and_theme(ctx: &egui::Context) {
+    // 1. Load crisp Windows native UI + Thai + Monospace fonts
+    let mut fonts = egui::FontDefinitions::default();
+    let load_font = |fonts: &mut egui::FontDefinitions, key: &str, paths: &[&str]| -> bool {
+        for p in paths {
+            if let Ok(bytes) = std::fs::read(p) {
+                fonts
+                    .font_data
+                    .insert(key.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                return true;
+            }
+        }
+        false
+    };
+
+    let has_segoe = load_font(&mut fonts, "win_segoe", &[r"C:\Windows\Fonts\segoeui.ttf"]);
+    let has_thai = load_font(
+        &mut fonts,
+        "win_thai",
+        &[r"C:\Windows\Fonts\LeelawUI.ttf", r"C:\Windows\Fonts\tahoma.ttf"],
+    );
+    let has_mono = load_font(
+        &mut fonts,
+        "win_mono",
+        &[r"C:\Windows\Fonts\CascadiaMono.ttf", r"C:\Windows\Fonts\consola.ttf"],
+    );
+
+    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        if has_thai {
+            prop.insert(0, "win_thai".to_owned());
+        }
+        if has_segoe {
+            prop.insert(0, "win_segoe".to_owned());
+        }
+    }
+    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        if has_thai {
+            mono.insert(0, "win_thai".to_owned());
+        }
+        if has_mono {
+            mono.insert(0, "win_mono".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+
+    // 2. Refined dark slate + electric blue/cyan studio theme
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(16);
+    style.spacing.menu_margin = egui::Margin::same(10);
+    style.spacing.interact_size.y = 28.0;
+
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(20.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(13.5, egui::FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+    );
+
+    let mut vis = egui::Visuals::dark();
+    vis.panel_fill = egui::Color32::from_rgb(13, 17, 23);
+    vis.window_fill = egui::Color32::from_rgb(22, 27, 34);
+    vis.extreme_bg_color = egui::Color32::from_rgb(9, 13, 19);
+    vis.faint_bg_color = egui::Color32::from_rgb(26, 32, 44);
+    vis.window_corner_radius = egui::CornerRadius::same(12);
+    vis.menu_corner_radius = egui::CornerRadius::same(10);
+    vis.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 52, 69));
+    vis.selection.bg_fill = egui::Color32::from_rgb(37, 99, 235);
+    vis.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 165, 250));
+
+    vis.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(22, 27, 34);
+    vis.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 48, 66));
+    vis.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 237, 243));
+    vis.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+
+    vis.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 38, 51);
+    vis.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(30, 38, 51);
+    vis.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 60, 82));
+    vis.widgets.inactive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(226, 232, 240));
+    vis.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+
+    vis.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 52, 71);
+    vis.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(40, 52, 71);
+    vis.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(75, 98, 134));
+    vis.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    vis.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+
+    vis.widgets.active.bg_fill = egui::Color32::from_rgb(37, 99, 235);
+    vis.widgets.active.weak_bg_fill = egui::Color32::from_rgb(37, 99, 235);
+    vis.widgets.active.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 165, 250));
+    vis.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    vis.widgets.active.corner_radius = egui::CornerRadius::same(8);
+
+    style.visuals = vis;
+    ctx.set_style(style);
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgb(22, 27, 34))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 48, 66)))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(18))
+}
 
 struct ViewerVideoPipe {
     pkt_tx: std_mpsc::Sender<VideoFramePacket>,
@@ -133,12 +260,15 @@ pub struct PendingReconnect {
 }
 
 pub struct RdeskApp {
+    rt: tokio::runtime::Handle,
     data_dir: PathBuf,
     identity: IdentityKeys,
     config: AppConfig,
     net: NetworkEngineHandle,
     host_rx: mpsc::UnboundedReceiver<HostEvent>,
     viewer_rx: mpsc::UnboundedReceiver<ViewerEvent>,
+    logo_texture: Option<egui::TextureHandle>,
+    copied_feedback: Option<(String, Instant)>,
 
     // Home screen state
     otp: String,
@@ -161,7 +291,18 @@ pub struct RdeskApp {
     settings_require_otp: bool,
     settings_unattended_enabled: bool,
     settings_new_password: String,
+    settings_check_updates: bool,
+    settings_update_url: String,
     settings_status: Option<String>,
+
+    // Update checker state
+    update_tx: mpsc::UnboundedSender<(bool, UpdateCheckResult)>,
+    update_rx: mpsc::UnboundedReceiver<(bool, UpdateCheckResult)>,
+    update_available: Option<UpdateInfo>,
+    update_dismissed: bool,
+    show_release_notes: bool,
+    update_check_status: Option<String>,
+    update_checking: bool,
 
     // Host security state
     pending_consents: Vec<PendingConsentRequest>,
@@ -180,7 +321,9 @@ pub struct RdeskApp {
 }
 
 impl RdeskApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        rt: tokio::runtime::Handle,
         data_dir: PathBuf,
         identity: IdentityKeys,
         config: AppConfig,
@@ -188,19 +331,46 @@ impl RdeskApp {
         net: NetworkEngineHandle,
         host_rx: mpsc::UnboundedReceiver<HostEvent>,
         viewer_rx: mpsc::UnboundedReceiver<ViewerEvent>,
+        ctx: egui::Context,
     ) -> Self {
+        let logo_texture = image::load_from_memory(crate::LOGO_PNG_BYTES)
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                ctx.load_texture("deskcontrol_logo", color_img, egui::TextureOptions::LINEAR)
+            });
+
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
+        if config.check_updates {
+            let url = config.update_manifest_url.clone();
+            let tx = update_tx.clone();
+            let ctx_up = ctx.clone();
+            rt.spawn(async move {
+                let res = check_for_updates(&url).await;
+                let _ = tx.send((false, res));
+                ctx_up.request_repaint();
+            });
+        }
+
         Self {
+            rt,
             settings_relay_url: config.relay_url.clone(),
             settings_direct_port: config.direct_tcp_port.to_string(),
             settings_device_name: config.device_name.clone(),
             settings_require_otp: config.require_otp_for_attended,
             settings_unattended_enabled: config.unattended_enabled,
+            settings_check_updates: config.check_updates,
+            settings_update_url: config.update_manifest_url.clone(),
             data_dir,
             identity,
             config,
             net,
             host_rx,
             viewer_rx,
+            logo_texture,
+            copied_feedback: None,
             otp,
             show_otp: true,
             remote_id_input: String::new(),
@@ -213,6 +383,13 @@ impl RdeskApp {
             show_settings: false,
             settings_new_password: String::new(),
             settings_status: None,
+            update_tx,
+            update_rx,
+            update_available: None,
+            update_dismissed: false,
+            show_release_notes: false,
+            update_check_status: None,
+            update_checking: false,
             pending_consents: Vec::new(),
             consent_permissions: HashMap::new(),
             active_host_sessions: Vec::new(),
@@ -232,6 +409,28 @@ impl RdeskApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok((manual, res)) = self.update_rx.try_recv() {
+            self.update_checking = false;
+            match res {
+                UpdateCheckResult::Available(info) => {
+                    self.update_check_status = Some(format!("Update available: v{}", info.version));
+                    self.update_available = Some(info);
+                    self.update_dismissed = false;
+                }
+                UpdateCheckResult::UpToDate => {
+                    if manual {
+                        self.update_check_status =
+                            Some(format!("You are on the latest version (v{CURRENT_VERSION})."));
+                    }
+                }
+                UpdateCheckResult::Error(e) => {
+                    if manual {
+                        self.update_check_status = Some(e);
+                    }
+                }
+            }
+        }
+
         while let Ok(ev) = self.host_rx.try_recv() {
             match ev {
                 HostEvent::RelayStatusChanged(st) => {
@@ -874,6 +1073,40 @@ impl RdeskApp {
                     });
                 }
 
+                ui.separator();
+                ui.heading("Updates");
+                ui.checkbox(
+                    &mut self.settings_check_updates,
+                    "Automatically check for new DeskControl versions",
+                );
+                ui.label("Update Manifest URL:");
+                ui.text_edit_singleline(&mut self.settings_update_url);
+                ui.horizontal(|ui| {
+                    let check_btn = ui.add_enabled(
+                        !self.update_checking,
+                        egui::Button::new(if self.update_checking {
+                            "Checking..."
+                        } else {
+                            "Check for Updates"
+                        }),
+                    );
+                    if check_btn.clicked() {
+                        self.update_checking = true;
+                        self.update_check_status = Some("Checking...".into());
+                        let url = self.settings_update_url.trim().to_string();
+                        let tx = self.update_tx.clone();
+                        let ctx_up = ctx.clone();
+                        self.rt.spawn(async move {
+                            let res = check_for_updates(&url).await;
+                            let _ = tx.send((true, res));
+                            ctx_up.request_repaint();
+                        });
+                    }
+                    if let Some(st) = &self.update_check_status {
+                        ui.label(st);
+                    }
+                });
+
                 if let Some(msg) = &self.settings_status {
                     ui.colored_label(egui::Color32::from_rgb(100, 220, 140), msg);
                 }
@@ -890,6 +1123,9 @@ impl RdeskApp {
                         }
                         self.config.require_otp_for_attended = self.settings_require_otp;
                         self.config.unattended_enabled = self.settings_unattended_enabled;
+                        self.config.check_updates = self.settings_check_updates;
+                        self.config.update_manifest_url =
+                            self.settings_update_url.trim().to_string();
 
                         let mut err = None;
                         if !self.settings_new_password.is_empty() {
@@ -922,193 +1158,440 @@ impl RdeskApp {
         }
     }
 
-    fn render_main_screen(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.set_max_width(820.0);
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("rdesk").size(24.0).strong());
-                ui.add_space(12.0);
-                match &self.relay_status {
-                    RelayStatus::Online { observed_addr } => {
-                        let tip = observed_addr
-                            .map(|a| format!("Connected via relay ({a})"))
-                            .unwrap_or_else(|| "Connected to relay".into());
-                        ui.colored_label(egui::Color32::from_rgb(80, 210, 120), "● Ready")
-                            .on_hover_text(tip);
-                    }
-                    RelayStatus::Connecting => {
-                        ui.colored_label(egui::Color32::from_rgb(230, 190, 80), "● Connecting...");
-                    }
-                    RelayStatus::Disconnected => {
-                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), "● Offline");
-                    }
-                    RelayStatus::Error(e) => {
-                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), "● Relay Error")
-                            .on_hover_text(e);
-                    }
+    fn render_release_notes_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_release_notes {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            self.show_release_notes = false;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(format!("DeskControl v{} Available", info.version))
+            .open(&mut open)
+            .resizable(false)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "New version v{} (current v{})",
+                        info.version, CURRENT_VERSION
+                    ))
+                    .strong(),
+                );
+                if let Some(pub_at) = &info.published_at {
+                    ui.weak(format!("Published: {pub_at}"));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Settings").clicked() {
-                        self.settings_status = None;
-                        self.show_settings = true;
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        ui.label(&info.notes);
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let dl = egui::Button::new(
+                        egui::RichText::new("Download Update")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(37, 99, 235));
+                    if ui.add(dl).clicked() {
+                        let _ = webbrowser::open(&info.download_url);
                     }
-                    if self.pending_reconnect.is_some()
-                        && ui.button("Cancel Reconnect").clicked()
-                    {
-                        self.pending_reconnect = None;
-                        self.connect_error = Some("Auto-reconnect cancelled.".into());
+                    if ui.button("Later").clicked() {
+                        self.show_release_notes = false;
                     }
                 });
             });
+        if !open {
+            self.show_release_notes = false;
+        }
+    }
 
-            ui.add_space(12.0);
-            ui.columns(2, |cols| {
-                cols[0].group(|ui| {
-                    ui.set_min_height(155.0);
-                    ui.label(egui::RichText::new("Your ID").weak());
-                    ui.horizontal(|ui| {
-                        let id_text = self.identity.peer_id.to_string();
-                        ui.label(
-                            egui::RichText::new(&id_text)
-                                .size(26.0)
-                                .strong()
-                                .monospace(),
-                        );
-                        if ui.button("Copy").clicked() {
-                            ui.ctx().copy_text(self.identity.peer_id.compact());
-                        }
-                    });
-                    ui.monospace(format!("Fingerprint: {}", self.identity.fingerprint()));
-
-                    ui.add_space(10.0);
-                    ui.label(egui::RichText::new("One-Time Password").weak());
-                    ui.horizontal(|ui| {
-                        let display = if self.show_otp {
-                            self.otp.clone()
-                        } else {
-                            "••••••••".to_string()
-                        };
-                        ui.label(
-                            egui::RichText::new(display)
-                                .size(18.0)
-                                .strong()
-                                .monospace(),
-                        );
-                        if ui.button("Refresh").clicked() {
-                            self.otp = generate_otp();
-                            self.net.refresh_otp(self.otp.clone());
-                        }
-                        if ui.button("Copy").clicked() {
-                            ui.ctx().copy_text(self.otp.clone());
-                        }
-                        if ui
-                            .button(if self.show_otp { "Hide" } else { "Show" })
-                            .clicked()
-                        {
-                            self.show_otp = !self.show_otp;
-                        }
-                    });
-                });
-
-                cols[1].group(|ui| {
-                    ui.set_min_height(155.0);
-                    ui.label(egui::RichText::new("Remote ID").weak());
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.remote_id_input)
-                            .hint_text("123 456 789")
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.remote_password_input)
-                                .password(true)
-                                .hint_text("Password (OTP or unattended)")
-                                .desired_width(210.0),
-                        );
-                        ui.checkbox(&mut self.use_unattended_auth, "Unattended");
-                    });
-                    ui.add_space(8.0);
-                    let enter_pressed =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let connect_clicked = ui
-                        .add_sized([130.0, 30.0], egui::Button::new("Connect"))
-                        .clicked();
-                    if connect_clicked || enter_pressed {
-                        match self.remote_id_input.parse::<PeerId>() {
-                            Ok(pid) => self.start_connect(pid),
-                            Err(_) => {
-                                self.connect_error = Some(
-                                    "Enter a valid 9-digit Remote ID (100000000 - 999999999)"
-                                        .into(),
+    fn render_main_screen(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(13, 17, 23))
+                    .inner_margin(egui::Margin::symmetric(24, 20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(880.0);
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.add(egui::Image::from_texture((logo.id(), egui::vec2(34.0, 34.0))));
+                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("DeskControl")
+                                    .size(22.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("v{CURRENT_VERSION}"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                        });
+                        match &self.relay_status {
+                            RelayStatus::Online { observed_addr } => {
+                                let tip = observed_addr
+                                    .map(|a| format!("Connected via relay ({a})"))
+                                    .unwrap_or_else(|| "Connected to relay".into());
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(52, 211, 153),
+                                    "● Ready for connections",
+                                )
+                                .on_hover_text(tip);
+                            }
+                            RelayStatus::Connecting => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(251, 191, 36),
+                                    "● Connecting to relay...",
                                 );
                             }
-                        }
-                    }
-                    if let Some(err) = &self.connect_error {
-                        ui.colored_label(egui::Color32::from_rgb(235, 100, 100), err);
-                    }
-                });
-            });
-
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new("Recent Connections").size(16.0).strong());
-            ui.add_space(4.0);
-
-            if self.config.recent_peers.is_empty() {
-                ui.weak("No recent connections yet.");
-            } else {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut connect_to: Option<PeerId> = None;
-                    let mut toggle_fav: Option<PeerId> = None;
-                    let mut save_alias: Option<(PeerId, String)> = None;
-                    let mut remove_id: Option<PeerId> = None;
-
-                    for peer in &self.config.recent_peers {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                let star = if peer.favorite { "★" } else { "☆" };
-                                if ui.button(star).clicked() {
-                                    toggle_fav = Some(peer.peer_id);
-                                }
-                                if self.editing_alias_for == Some(peer.peer_id) {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.alias_draft)
-                                            .desired_width(180.0),
-                                    );
-                                    if ui.button("Save").clicked() {
-                                        save_alias = Some((peer.peer_id, self.alias_draft.clone()));
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        self.editing_alias_for = None;
-                                    }
-                                } else {
-                                    ui.vertical(|ui| {
-                                        ui.strong(&peer.alias);
-                                        let fp =
-                                            peer.fingerprint.as_deref().unwrap_or("unverified");
-                                        ui.monospace(format!("{}  |  FP: {}", peer.peer_id, fp));
-                                    });
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Remove").clicked() {
-                                            remove_id = Some(peer.peer_id);
-                                        }
-                                        if ui.button("Rename").clicked() {
-                                            self.editing_alias_for = Some(peer.peer_id);
-                                            self.alias_draft = peer.alias.clone();
-                                        }
-                                        if ui.button("Connect").clicked() {
-                                            connect_to = Some(peer.peer_id);
-                                        }
-                                    },
+                            RelayStatus::Disconnected => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(248, 113, 113),
+                                    "● Offline",
                                 );
+                            }
+                            RelayStatus::Error(e) => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(248, 113, 113),
+                                    "● Relay Error (hover for details)",
+                                )
+                                .on_hover_text(e);
+                            }
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Settings").clicked() {
+                            self.settings_status = None;
+                            self.show_settings = true;
+                        }
+                        if self.pending_reconnect.is_some()
+                            && ui.button("Cancel Reconnect").clicked()
+                        {
+                            self.pending_reconnect = None;
+                            self.connect_error = Some("Auto-reconnect cancelled.".into());
+                        }
+                    });
+                });
+
+                // Update suggestion banner when a new version is detected
+                if !self.update_dismissed {
+                    if let Some(info) = self.update_available.clone() {
+                        ui.add_space(10.0);
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(23, 37, 68))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(56, 189, 248),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "New version available: DeskControl v{} (current v{CURRENT_VERSION})",
+                                            info.version
+                                        ))
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(224, 242, 254)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("Dismiss").clicked() {
+                                                self.update_dismissed = true;
+                                            }
+                                            let dl_btn = egui::Button::new(
+                                                egui::RichText::new("Download")
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(37, 99, 235));
+                                            if ui.add(dl_btn).clicked() {
+                                                let _ = webbrowser::open(&info.download_url);
+                                            }
+                                            if ui.button("What's New").clicked() {
+                                                self.show_release_notes = true;
+                                            }
+                                        },
+                                    );
+                                });
                             });
-                        });
                     }
+                }
+
+                ui.add_space(16.0);
+                ui.columns(2, |cols| {
+                    card_frame().show(&mut cols[0], |ui| {
+                        ui.set_min_height(172.0);
+                        ui.label(
+                            egui::RichText::new("YOUR ID")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let id_text = self.identity.peer_id.to_string();
+                            ui.label(
+                                egui::RichText::new(&id_text)
+                                    .size(28.0)
+                                    .strong()
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(96, 165, 250)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let copied_id = self
+                                        .copied_feedback
+                                        .as_ref()
+                                        .map(|(k, t)| {
+                                            k == "id" && t.elapsed() < Duration::from_secs(2)
+                                        })
+                                        .unwrap_or(false);
+                                    if ui
+                                        .button(if copied_id { "Copied" } else { "Copy" })
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(self.identity.peer_id.compact());
+                                        self.copied_feedback =
+                                            Some(("id".into(), Instant::now()));
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Fingerprint: {}",
+                                self.identity.fingerprint()
+                            ))
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_rgb(139, 148, 158)),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("ONE-TIME PASSWORD")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let display = if self.show_otp {
+                                self.otp.clone()
+                            } else {
+                                "••••••••".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(display)
+                                    .size(19.0)
+                                    .strong()
+                                    .monospace()
+                                    .color(egui::Color32::WHITE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button(if self.show_otp { "Hide" } else { "Show" })
+                                        .clicked()
+                                    {
+                                        self.show_otp = !self.show_otp;
+                                    }
+                                    let copied_otp = self
+                                        .copied_feedback
+                                        .as_ref()
+                                        .map(|(k, t)| {
+                                            k == "otp" && t.elapsed() < Duration::from_secs(2)
+                                        })
+                                        .unwrap_or(false);
+                                    if ui
+                                        .button(if copied_otp { "Copied" } else { "Copy" })
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(self.otp.clone());
+                                        self.copied_feedback =
+                                            Some(("otp".into(), Instant::now()));
+                                    }
+                                    if ui.button("Refresh").clicked() {
+                                        self.otp = generate_otp();
+                                        self.net.refresh_otp(self.otp.clone());
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                    card_frame().show(&mut cols[1], |ui| {
+                        ui.set_min_height(172.0);
+                        ui.label(
+                            egui::RichText::new("REMOTE ID")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                        );
+                        ui.add_space(4.0);
+                        let resp = ui.add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::TextEdit::singleline(&mut self.remote_id_input)
+                                .hint_text("123 456 789")
+                                .font(egui::FontId::new(18.0, egui::FontFamily::Monospace)),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [(ui.available_width() - 115.0).max(120.0), 30.0],
+                                egui::TextEdit::singleline(&mut self.remote_password_input)
+                                    .password(true)
+                                    .hint_text("Password (OTP or unattended)"),
+                            );
+                            ui.checkbox(&mut self.use_unattended_auth, "Unattended");
+                        });
+                        ui.add_space(14.0);
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let connect_btn = egui::Button::new(
+                            egui::RichText::new("Connect")
+                                .size(15.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(37, 99, 235));
+                        let connect_clicked = ui
+                            .add_sized([ui.available_width(), 36.0], connect_btn)
+                            .clicked();
+                        if connect_clicked || enter_pressed {
+                            match self.remote_id_input.parse::<PeerId>() {
+                                Ok(pid) => self.start_connect(pid),
+                                Err(_) => {
+                                    self.connect_error = Some(
+                                        "Enter a valid 9-digit Remote ID (100000000 - 999999999)"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(err) = &self.connect_error {
+                            ui.add_space(4.0);
+                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+                        }
+                    });
+                });
+
+                ui.add_space(18.0);
+                ui.label(
+                    egui::RichText::new("RECENT CONNECTIONS")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(6.0);
+
+                if self.config.recent_peers.is_empty() {
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.weak("No recent connections yet. Enter a Remote ID above to start a session.");
+                    });
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let mut connect_to: Option<PeerId> = None;
+                        let mut toggle_fav: Option<PeerId> = None;
+                        let mut save_alias: Option<(PeerId, String)> = None;
+                        let mut remove_id: Option<PeerId> = None;
+
+                        for peer in &self.config.recent_peers {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(22, 27, 34))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgb(38, 48, 66),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let star = if peer.favorite { "★" } else { "☆" };
+                                        let star_color = if peer.favorite {
+                                            egui::Color32::from_rgb(251, 191, 36)
+                                        } else {
+                                            egui::Color32::from_rgb(139, 148, 158)
+                                        };
+                                        if ui
+                                            .button(egui::RichText::new(star).color(star_color))
+                                            .clicked()
+                                        {
+                                            toggle_fav = Some(peer.peer_id);
+                                        }
+                                        if self.editing_alias_for == Some(peer.peer_id) {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.alias_draft)
+                                                    .desired_width(180.0),
+                                            );
+                                            if ui.button("Save").clicked() {
+                                                save_alias =
+                                                    Some((peer.peer_id, self.alias_draft.clone()));
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                self.editing_alias_for = None;
+                                            }
+                                        } else {
+                                            ui.vertical(|ui| {
+                                                ui.strong(&peer.alias);
+                                                let fp = peer
+                                                    .fingerprint
+                                                    .as_deref()
+                                                    .unwrap_or("unverified");
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}  ·  FP: {}",
+                                                        peer.peer_id, fp
+                                                    ))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                                                );
+                                            });
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button("Remove").clicked() {
+                                                    remove_id = Some(peer.peer_id);
+                                                }
+                                                if ui.button("Rename").clicked() {
+                                                    self.editing_alias_for = Some(peer.peer_id);
+                                                    self.alias_draft = peer.alias.clone();
+                                                }
+                                                let cbtn = egui::Button::new(
+                                                    egui::RichText::new("Connect")
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(egui::Color32::from_rgb(37, 99, 235));
+                                                if ui.add(cbtn).clicked() {
+                                                    connect_to = Some(peer.peer_id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
 
                     if let Some(pid) = toggle_fav {
                         if let Some(p) = self
@@ -2200,6 +2683,7 @@ impl eframe::App for RdeskApp {
         self.render_host_chat_window(ctx);
         self.render_consent_modals(ctx);
         self.render_settings_window(ctx);
+        self.render_release_notes_modal(ctx);
 
         if self.viewer_session.is_some() {
             self.render_viewer_session(ctx);

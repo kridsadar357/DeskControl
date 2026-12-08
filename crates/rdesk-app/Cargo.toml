@@ -21,12 +21,17 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 openh264 = "0.9.10"
 rand.workspace = true
 rdesk-core = { path = "../rdesk-core" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+webbrowser = "1.2"
+webpki-roots = "1.0"
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]

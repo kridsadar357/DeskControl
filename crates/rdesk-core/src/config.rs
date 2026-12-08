@@ -46,6 +46,8 @@ pub struct AppConfig {
     pub target_bitrate_kbps: u32,
     pub audio_enabled: bool,
     pub device_name: String,
+    pub check_updates: bool,
+    pub update_manifest_url: String,
     pub recent_peers: Vec<RecentPeer>,
 }
 
@@ -66,6 +68,8 @@ impl Default for AppConfig {
             target_bitrate_kbps: 4000,
             audio_enabled: false,
             device_name: host,
+            check_updates: true,
+            update_manifest_url: "https://api.github.com/repos/tardev/rdesk/releases/latest".to_string(),
             recent_peers: Vec::new(),
         }
     }

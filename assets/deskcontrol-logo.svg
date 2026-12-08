@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="240" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="screenGlow" x1="64" y1="84" x2="172" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle background -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="52" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+
+  <!-- Remote host display (back-right) -->
+  <rect x="88" y="54" width="114" height="82" rx="14" fill="rgba(255,255,255,0.22)" stroke="rgba(255,255,255,0.65)" stroke-width="4"/>
+  <rect x="128" y="142" width="34" height="7" rx="3.5" fill="rgba(255,255,255,0.5)"/>
+
+  <!-- Local control display (front-left) -->
+  <g filter="url(#shadow)">
+    <rect x="52" y="92" width="124" height="88" rx="14" fill="#FFFFFF"/>
+    <rect x="62" y="102" width="104" height="62" rx="8" fill="url(#screenGlow)"/>
+    <rect x="94" y="186" width="40" height="8" rx="4" fill="#FFFFFF"/>
+    <rect x="82" y="196" width="64" height="7" rx="3.5" fill="rgba(255,255,255,0.85)"/>
+  </g>
+
+  <!-- Precision control cursor -->
+  <path d="M104 114 L104 154 L115 144 L124 162 L133 157 L124 139 L138 139 Z" fill="#1E3A8A" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+</svg>

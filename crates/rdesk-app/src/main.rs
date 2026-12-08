@@ -9,6 +9,7 @@ mod input;
 mod net;
 mod service;
 mod ui;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,8 +24,10 @@ use tracing_subscriber::EnvFilter;
 use crate::net::{spawn_network_engine, HostEvent, ViewerEvent};
 use crate::ui::RdeskApp;
 
+pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/deskcontrol-logo.png");
+
 #[derive(Debug, Parser)]
-#[command(name = "rdesk", about = "Encrypted remote desktop")]
+#[command(name = "deskcontrol", about = "DeskControl encrypted remote desktop")]
 struct CliArgs {
     #[arg(long)]
     relay: Option<String>,
@@ -40,6 +43,16 @@ struct CliArgs {
     uninstall_service: bool,
     #[arg(long)]
     sync_dir: Option<PathBuf>,
+}
+
+fn load_app_icon() -> Option<eframe::egui::IconData> {
+    let img = image::load_from_memory(LOGO_PNG_BYTES).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn main() -> Result<()> {
@@ -81,20 +94,26 @@ fn main() -> Result<()> {
     let (host_tx, host_rx) = mpsc::unbounded_channel::<HostEvent>();
     let (viewer_tx, viewer_rx) = mpsc::unbounded_channel::<ViewerEvent>();
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([960.0, 660.0])
+        .with_min_inner_size([680.0, 500.0])
+        .with_title("DeskControl");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([640.0, 460.0])
-            .with_title("rdesk"),
+        viewport,
         ..Default::default()
     };
 
     let rt_handle = rt.handle().clone();
     let prefill_connect = args.connect;
     eframe::run_native(
-        "rdesk",
+        "DeskControl",
         native_options,
         Box::new(move |cc| {
+            ui::configure_fonts_and_theme(&cc.egui_ctx);
             let egui_ctx = cc.egui_ctx.clone();
             let repaint_cb = Arc::new(move || {
                 egui_ctx.request_repaint();
@@ -109,6 +128,7 @@ fn main() -> Result<()> {
                 repaint_cb,
             );
             let mut app = RdeskApp::new(
+                rt_handle,
                 data_dir,
                 identity,
                 config,
@@ -116,6 +136,7 @@ fn main() -> Result<()> {
                 net,
                 host_rx,
                 viewer_rx,
+                cc.egui_ctx.clone(),
             );
             if let Some(cid) = prefill_connect {
                 app.set_initial_remote_id(cid);
