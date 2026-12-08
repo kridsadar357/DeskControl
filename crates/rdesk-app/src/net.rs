@@ -1706,16 +1706,8 @@ async fn run_host_incoming_session(
     *shared.current_otp.write().await = new_otp.clone();
     let _ = host_tx.send(HostEvent::OtpRotated(new_otp));
 
-    // Send AuthStatusUpdate::Accepted
-    let monitors = vec![MonitorInfo {
-        index: 0,
-        name: "Primary Display".into(),
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-        is_primary: true,
-    }];
+    // Send AuthStatusUpdate::Accepted with real enumerated monitors
+    let monitors = crate::host_session::host_monitors();
     if send_encrypted(
         &enc,
         &link.tx,
@@ -1736,10 +1728,16 @@ async fn run_host_incoming_session(
     let (out_msg_tx, mut out_msg_rx) = mpsc::channel::<SessionMessage>(256);
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<String>();
 
+    let worker = crate::host_session::HostSessionWorker::start(
+        cfg.clone(),
+        granted_permissions,
+        out_msg_tx.clone(),
+    );
+
     shared.active_host_sessions.write().await.insert(
         session_id,
         ActiveSessionControl {
-            outbound_tx: out_msg_tx,
+            outbound_tx: out_msg_tx.clone(),
             cancel_tx: Some(cancel_tx),
         },
     );
@@ -1772,7 +1770,8 @@ async fn run_host_incoming_session(
                 if let Ok(r) = res {
                     end_reason = r;
                 }
-                let _ = send_encrypted(&enc, &link.tx, &SessionMessage::Disconnect { reason: end_reason.clone() }).await;
+                let _ = out_msg_tx.send(SessionMessage::Disconnect { reason: end_reason.clone() }).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 break;
             }
             maybe_pkt = link.rx.recv() => {
@@ -1782,7 +1781,26 @@ async fn run_host_incoming_session(
                 match dec.decrypt_packet(&pkt) {
                     Ok(Some(plain)) => match decode_versioned::<SessionMessage>(&plain) {
                         Ok(SessionMessage::Ping { ts_ms }) => {
-                            let _ = send_encrypted(&enc, &link.tx, &SessionMessage::Pong { ts_ms }).await;
+                            let _ = out_msg_tx.try_send(SessionMessage::Pong { ts_ms });
+                        }
+                        Ok(SessionMessage::SelectMonitor { monitor_index }) => {
+                            worker.send(crate::host_session::HostWorkerCmd::SelectMonitor(monitor_index));
+                        }
+                        Ok(SessionMessage::RequestKeyframe) => {
+                            worker.send(crate::host_session::HostWorkerCmd::RequestKeyframe);
+                        }
+                        Ok(SessionMessage::QualityFeedback {
+                            rtt_ms,
+                            decode_fps,
+                            target_bitrate_kbps,
+                            target_fps,
+                        }) => {
+                            worker.send(crate::host_session::HostWorkerCmd::QualityFeedback {
+                                rtt_ms,
+                                decode_fps,
+                                target_bitrate_kbps,
+                                target_fps,
+                            });
                         }
                         Ok(SessionMessage::Disconnect { reason }) => {
                             end_reason = reason;
@@ -1807,6 +1825,7 @@ async fn run_host_incoming_session(
         }
     }
 
+    drop(worker);
     out_task.abort();
     shared.active_host_sessions.write().await.remove(&session_id);
     shared.relay_session_rx.write().await.remove(&session_id);

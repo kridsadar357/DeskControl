@@ -1,3 +1,6 @@
+mod capture;
+mod codec;
+mod host_session;
 mod net;
 mod ui;
 

@@ -1,0 +1,228 @@
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
+
+use rdesk_core::config::{AppConfig, QualityPreset};
+use rdesk_core::protocol::{MonitorInfo, SessionMessage, SessionPermissions, VideoFramePacket};
+use tokio::sync::mpsc;
+
+use crate::capture::{enumerate_monitors, CaptureResult, ScreenCapturer};
+use crate::codec::VideoEncoder;
+
+pub enum HostWorkerCmd {
+    SelectMonitor(u32),
+    RequestKeyframe,
+    QualityFeedback {
+        rtt_ms: u32,
+        decode_fps: f32,
+        target_bitrate_kbps: u32,
+        target_fps: u32,
+    },
+    Stop,
+}
+
+pub struct HostSessionWorker {
+    cmd_tx: std_mpsc::Sender<HostWorkerCmd>,
+}
+
+impl HostSessionWorker {
+    pub fn start(
+        cfg: AppConfig,
+        _permissions: SessionPermissions,
+        outbound_tx: mpsc::Sender<SessionMessage>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<HostWorkerCmd>();
+        std::thread::Builder::new()
+            .name("rdesk-host-stream".into())
+            .spawn(move || {
+                run_capture_encode_loop(cfg, outbound_tx, cmd_rx);
+            })
+            .expect("spawn capture thread");
+        Self { cmd_tx }
+    }
+
+    pub fn send(&self, cmd: HostWorkerCmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+}
+
+impl Drop for HostSessionWorker {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(HostWorkerCmd::Stop);
+    }
+}
+
+pub fn host_monitors() -> Vec<MonitorInfo> {
+    enumerate_monitors()
+}
+
+fn preset_limits(cfg: &AppConfig) -> (u32, u32, u32, u32) {
+    // (max_fps, max_kbps, min_fps, min_kbps)
+    match cfg.quality_preset {
+        QualityPreset::High => (60, 8000, 20, 1500),
+        QualityPreset::Balanced => (30, 3500, 12, 800),
+        QualityPreset::LowBandwidth => (15, 1200, 8, 350),
+        QualityPreset::Auto => (cfg.target_fps.clamp(15, 60), cfg.target_bitrate_kbps.clamp(1000, 10000), 10, 400),
+    }
+}
+
+fn run_capture_encode_loop(
+    cfg: AppConfig,
+    outbound_tx: mpsc::Sender<SessionMessage>,
+    cmd_rx: std_mpsc::Receiver<HostWorkerCmd>,
+) {
+    let mut capturer = match ScreenCapturer::new(0) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("screen capturer init failed: {e:#}");
+            return;
+        }
+    };
+
+    let (max_fps, max_kbps, min_fps, min_kbps) = preset_limits(&cfg);
+    let mut cur_fps = max_fps;
+    let mut cur_kbps = max_kbps;
+    let mut encoder: Option<VideoEncoder> = None;
+    let mut active_monitor = 0u32;
+    let mut seq = 0u64;
+    let mut sent_initial = false;
+    let mut need_keyframe = true;
+    let mut last_drop_at = Instant::now() - Duration::from_secs(10);
+    let mut last_ramp_at = Instant::now();
+
+    loop {
+        let frame_start = Instant::now();
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                HostWorkerCmd::Stop => return,
+                HostWorkerCmd::SelectMonitor(idx) => {
+                    active_monitor = idx;
+                    capturer.select_monitor(idx);
+                    sent_initial = false;
+                    need_keyframe = true;
+                    if let Some(enc) = encoder.as_mut() {
+                        enc.force_keyframe();
+                    }
+                }
+                HostWorkerCmd::RequestKeyframe => {
+                    need_keyframe = true;
+                    if let Some(enc) = encoder.as_mut() {
+                        enc.force_keyframe();
+                    }
+                }
+                HostWorkerCmd::QualityFeedback {
+                    rtt_ms,
+                    decode_fps,
+                    target_bitrate_kbps,
+                    target_fps,
+                } => {
+                    if rtt_ms > 180 || (decode_fps > 0.1 && decode_fps < (cur_fps as f32 * 0.6)) {
+                        cur_kbps = ((cur_kbps * 4) / 5).max(min_kbps);
+                        cur_fps = cur_fps.saturating_sub(4).max(min_fps);
+                        last_drop_at = Instant::now();
+                    } else if target_bitrate_kbps > 0 && target_fps > 0 {
+                        cur_kbps = target_bitrate_kbps.clamp(min_kbps, max_kbps);
+                        cur_fps = target_fps.clamp(min_fps, max_fps);
+                    }
+                    if let Some(enc) = encoder.as_mut() {
+                        enc.update_rate(cur_fps, cur_kbps);
+                    }
+                }
+            }
+        }
+
+        let interval = Duration::from_millis((1000 / cur_fps.max(1)) as u64);
+        let cap_timeout = (interval.as_millis() as u32).clamp(16, 60);
+
+        let maybe_frame = match capturer.capture_frame(cap_timeout) {
+            Ok(CaptureResult::Frame(f)) => Some(f),
+            Ok(CaptureResult::Unchanged) => {
+                if !sent_initial || need_keyframe {
+                    capturer.last_frame().cloned()
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                tracing::warn!("capture error: {e:#}");
+                std::thread::sleep(Duration::from_millis(100));
+                None
+            }
+        };
+
+        if let Some(frame) = maybe_frame {
+            // Reserve 16 slots in outbound_tx for control/input/pong/chat
+            if outbound_tx.capacity() <= 16 {
+                cur_kbps = ((cur_kbps * 3) / 4).max(min_kbps);
+                cur_fps = cur_fps.saturating_sub(4).max(min_fps);
+                last_drop_at = Instant::now();
+                if let Some(enc) = encoder.as_mut() {
+                    enc.update_rate(cur_fps, cur_kbps);
+                    enc.force_keyframe();
+                }
+                std::thread::sleep(interval);
+                continue;
+            }
+
+            if encoder.is_none() {
+                match VideoEncoder::new(frame.width, frame.height, cur_fps, cur_kbps) {
+                    Ok(enc) => {
+                        tracing::info!("host video encoder active: {}", enc.backend_name());
+                        encoder = Some(enc);
+                    }
+                    Err(e) => {
+                        tracing::error!("video encoder init error: {e:#}");
+                        return;
+                    }
+                }
+            }
+
+            if let Some(enc) = encoder.as_mut() {
+                if need_keyframe {
+                    enc.force_keyframe();
+                    need_keyframe = false;
+                }
+                match enc.encode_bgra(&frame.bgra, frame.width, frame.height) {
+                    Ok(Some(chunk)) => {
+                        seq += 1;
+                        sent_initial = true;
+                        let ts_ms = chrono::Utc::now().timestamp_millis() as u64;
+                        let pkt = VideoFramePacket {
+                            monitor_index: active_monitor,
+                            width: chunk.width,
+                            height: chunk.height,
+                            codec: chunk.codec,
+                            is_keyframe: chunk.is_keyframe,
+                            timestamp_ms: ts_ms,
+                            seq,
+                            data: chunk.data,
+                        };
+                        if outbound_tx.try_send(SessionMessage::VideoFrame(pkt)).is_err() {
+                            cur_kbps = ((cur_kbps * 3) / 4).max(min_kbps);
+                            cur_fps = cur_fps.saturating_sub(4).max(min_fps);
+                            last_drop_at = Instant::now();
+                            enc.update_rate(cur_fps, cur_kbps);
+                            enc.force_keyframe();
+                        } else if last_drop_at.elapsed() >= Duration::from_secs(3)
+                            && last_ramp_at.elapsed() >= Duration::from_secs(2)
+                        {
+                            cur_kbps = ((cur_kbps * 115) / 100).min(max_kbps);
+                            cur_fps = (cur_fps + 2).min(max_fps);
+                            last_ramp_at = Instant::now();
+                            enc.update_rate(cur_fps, cur_kbps);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("encode frame error: {e:#}");
+                    }
+                }
+            }
+        }
+
+        let elapsed = frame_start.elapsed();
+        if elapsed < interval {
+            std::thread::sleep(interval - elapsed);
+        }
+    }
+}

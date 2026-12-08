@@ -1,19 +1,58 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rdesk_core::config::{save_config, AppConfig, QualityPreset};
 use rdesk_core::crypto::{generate_otp, hash_password, IdentityKeys, VerifiedPeerInfo};
 use rdesk_core::protocol::{
-    AuthMode, MonitorInfo, PeerId, SessionMessage, SessionPermissions,
+    AuthMode, MonitorInfo, PeerId, SessionMessage, SessionPermissions, VideoFramePacket,
 };
 use tokio::sync::mpsc;
 
+use crate::codec::{DecodedRgbaFrame, VideoDecoder};
 use crate::net::{
     ActiveHostSessionInfo, ConsentDecision, HostEvent, NetworkEngineHandle, PendingConsentRequest,
     RelayStatus, TransportKind, ViewerEvent,
 };
+
+struct ViewerVideoPipe {
+    pkt_tx: std_mpsc::Sender<VideoFramePacket>,
+    frame_rx: std_mpsc::Receiver<DecodedRgbaFrame>,
+}
+
+impl ViewerVideoPipe {
+    fn spawn(ctx: egui::Context) -> Self {
+        let (pkt_tx, pkt_rx) = std_mpsc::channel::<VideoFramePacket>();
+        let (frame_tx, frame_rx) = std_mpsc::channel::<DecodedRgbaFrame>();
+        std::thread::Builder::new()
+            .name("rdesk-viewer-decode".into())
+            .spawn(move || {
+                let mut decoder = match VideoDecoder::new() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!("video decoder init failed: {e:#}");
+                        return;
+                    }
+                };
+                while let Ok(pkt) = pkt_rx.recv() {
+                    match decoder.decode(pkt.codec, pkt.width, pkt.height, &pkt.data) {
+                        Ok(Some(decoded)) => {
+                            let _ = frame_tx.send(decoded);
+                            ctx.request_repaint();
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!("decode frame skipped: {e:#}");
+                        }
+                    }
+                }
+            })
+            .expect("spawn decoder thread");
+        Self { pkt_tx, frame_rx }
+    }
+}
 
 pub struct ViewerSessionState {
     pub session_id: Option<u64>,
@@ -33,6 +72,16 @@ pub struct ViewerSessionState {
     pub toolbar_pinned: bool,
     pub last_top_hover: Instant,
     pub view_only: bool,
+
+    // M2 video & quality telemetry
+    video_pipe: Option<ViewerVideoPipe>,
+    screen_texture: Option<egui::TextureHandle>,
+    frame_size: Option<[u32; 2]>,
+    rx_bytes_accum: u64,
+    decoded_frames_accum: u32,
+    stats_window_start: Instant,
+    current_fps: f32,
+    current_kbps: u32,
 }
 
 pub struct RdeskApp {
@@ -168,7 +217,15 @@ impl RdeskApp {
                         last_ping_sent: Instant::now(),
                         toolbar_pinned: false,
                         last_top_hover: Instant::now(),
-                        view_only: false,
+                        view_only: true,
+                        video_pipe: None,
+                        screen_texture: None,
+                        frame_size: None,
+                        rx_bytes_accum: 0,
+                        decoded_frames_accum: 0,
+                        stats_window_start: Instant::now(),
+                        current_fps: 0.0,
+                        current_kbps: 0,
                     });
                 }
                 ViewerEvent::WaitingHostConsent {
@@ -206,19 +263,37 @@ impl RdeskApp {
                         vs.waiting_consent = false;
                         vs.connected = true;
                         vs.permissions = permissions;
+                        vs.active_monitor = monitors
+                            .iter()
+                            .find(|m| m.is_primary)
+                            .map(|m| m.index)
+                            .unwrap_or(0);
                         vs.monitors = monitors;
                         vs.host_name = host_name;
                         vs.host_os = host_os;
-                        vs.status_text = "Encrypted E2E session active".into();
+                        vs.status_text = "Waiting for initial video keyframe...".into();
                         vs.last_top_hover = Instant::now();
+                        vs.stats_window_start = Instant::now();
+                        vs.video_pipe = Some(ViewerVideoPipe::spawn(ctx.clone()));
                     }
+                    self.net
+                        .send_viewer_message(session_id, SessionMessage::RequestKeyframe);
                 }
                 ViewerEvent::Message { session_id, msg } => {
                     if let Some(vs) = &mut self.viewer_session {
                         if vs.session_id == Some(session_id) {
-                            if let SessionMessage::Pong { ts_ms } = msg {
-                                let now = chrono::Utc::now().timestamp_millis() as u64;
-                                vs.rtt_ms = Some(now.saturating_sub(ts_ms) as u32);
+                            match msg {
+                                SessionMessage::Pong { ts_ms } => {
+                                    let now = chrono::Utc::now().timestamp_millis() as u64;
+                                    vs.rtt_ms = Some(now.saturating_sub(ts_ms) as u32);
+                                }
+                                SessionMessage::VideoFrame(pkt) => {
+                                    vs.rx_bytes_accum += pkt.data.len() as u64;
+                                    if let Some(pipe) = &vs.video_pipe {
+                                        let _ = pipe.pkt_tx.send(pkt);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -226,6 +301,57 @@ impl RdeskApp {
                 ViewerEvent::Disconnected { reason, .. } => {
                     self.viewer_session = None;
                     self.connect_error = Some(reason);
+                }
+            }
+        }
+
+        // Drain decoded video frames onto GPU texture & update telemetry window
+        if let Some(vs) = &mut self.viewer_session {
+            let mut latest: Option<DecodedRgbaFrame> = None;
+            if let Some(pipe) = &vs.video_pipe {
+                while let Ok(frame) = pipe.frame_rx.try_recv() {
+                    vs.decoded_frames_accum += 1;
+                    latest = Some(frame);
+                }
+            }
+            if let Some(frame) = latest {
+                let w = frame.width as usize;
+                let h = frame.height as usize;
+                let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
+                match &mut vs.screen_texture {
+                    Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        vs.screen_texture = Some(ctx.load_texture(
+                            "remote_screen",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                vs.frame_size = Some([frame.width, frame.height]);
+            }
+
+            let elapsed = vs.stats_window_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let secs = elapsed.as_secs_f32().max(0.001);
+                vs.current_fps = vs.decoded_frames_accum as f32 / secs;
+                vs.current_kbps = ((vs.rx_bytes_accum as f32 * 8.0) / (secs * 1000.0)) as u32;
+                vs.decoded_frames_accum = 0;
+                vs.rx_bytes_accum = 0;
+                vs.stats_window_start = Instant::now();
+
+                if vs.connected {
+                    if let Some(sid) = vs.session_id {
+                        self.net.send_viewer_message(
+                            sid,
+                            SessionMessage::QualityFeedback {
+                                rtt_ms: vs.rtt_ms.unwrap_or(0),
+                                decode_fps: vs.current_fps,
+                                target_bitrate_kbps: 0,
+                                target_fps: 0,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -243,12 +369,8 @@ impl RdeskApp {
             Some(self.remote_password_input.trim().to_string())
         };
         self.connect_error = None;
-        self.net.connect_viewer(
-            target_id,
-            mode,
-            pw,
-            SessionPermissions::default(),
-        );
+        self.net
+            .connect_viewer(target_id, mode, pw, SessionPermissions::default());
     }
 
     fn render_active_host_banner(&mut self, ctx: &egui::Context) {
@@ -275,10 +397,7 @@ impl RdeskApp {
                         ui.label(
                             egui::RichText::new(format!(
                                 "Peer: {} ({}) | {} | SAS {}",
-                                first.peer_id,
-                                first.client_name,
-                                first.transport,
-                                first.session_sas
+                                first.peer_id, first.client_name, first.transport, first.session_sas
                             ))
                             .color(egui::Color32::from_rgb(255, 225, 225)),
                         );
@@ -393,7 +512,10 @@ impl RdeskApp {
 
                 ui.horizontal(|ui| {
                     ui.label("Direct LAN TCP Port:");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings_direct_port).desired_width(80.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_direct_port)
+                            .desired_width(80.0),
+                    );
                 });
 
                 ui.horizontal(|ui| {
@@ -427,10 +549,26 @@ impl RdeskApp {
                     egui::ComboBox::from_id_salt("quality_preset")
                         .selected_text(format!("{:?}", self.config.quality_preset))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.config.quality_preset, QualityPreset::Auto, "Auto");
-                            ui.selectable_value(&mut self.config.quality_preset, QualityPreset::High, "High");
-                            ui.selectable_value(&mut self.config.quality_preset, QualityPreset::Balanced, "Balanced");
-                            ui.selectable_value(&mut self.config.quality_preset, QualityPreset::LowBandwidth, "LowBandwidth");
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::Auto,
+                                "Auto",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::High,
+                                "High",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::Balanced,
+                                "Balanced",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::LowBandwidth,
+                                "LowBandwidth",
+                            );
                         });
                 });
 
@@ -517,7 +655,6 @@ impl RdeskApp {
 
             ui.add_space(12.0);
             ui.columns(2, |cols| {
-                // Left column: Your ID + One-Time Password
                 cols[0].group(|ui| {
                     ui.set_min_height(155.0);
                     ui.label(egui::RichText::new("Your ID").weak());
@@ -565,7 +702,6 @@ impl RdeskApp {
                     });
                 });
 
-                // Right column: Remote ID + Connect
                 cols[1].group(|ui| {
                     ui.set_min_height(155.0);
                     ui.label(egui::RichText::new("Remote ID").weak());
@@ -595,8 +731,10 @@ impl RdeskApp {
                         match self.remote_id_input.parse::<PeerId>() {
                             Ok(pid) => self.start_connect(pid),
                             Err(_) => {
-                                self.connect_error =
-                                    Some("Enter a valid 9-digit Remote ID (100000000 - 999999999)".into());
+                                self.connect_error = Some(
+                                    "Enter a valid 9-digit Remote ID (100000000 - 999999999)"
+                                        .into(),
+                                );
                             }
                         }
                     }
@@ -640,10 +778,8 @@ impl RdeskApp {
                                 } else {
                                     ui.vertical(|ui| {
                                         ui.strong(&peer.alias);
-                                        let fp = peer
-                                            .fingerprint
-                                            .as_deref()
-                                            .unwrap_or("unverified");
+                                        let fp =
+                                            peer.fingerprint.as_deref().unwrap_or("unverified");
                                         ui.monospace(format!("{}  |  FP: {}", peer.peer_id, fp));
                                     });
                                 }
@@ -667,13 +803,23 @@ impl RdeskApp {
                     }
 
                     if let Some(pid) = toggle_fav {
-                        if let Some(p) = self.config.recent_peers.iter_mut().find(|p| p.peer_id == pid) {
+                        if let Some(p) = self
+                            .config
+                            .recent_peers
+                            .iter_mut()
+                            .find(|p| p.peer_id == pid)
+                        {
                             p.favorite = !p.favorite;
                         }
                         let _ = save_config(&self.data_dir, &self.config);
                     }
                     if let Some((pid, alias)) = save_alias {
-                        if let Some(p) = self.config.recent_peers.iter_mut().find(|p| p.peer_id == pid) {
+                        if let Some(p) = self
+                            .config
+                            .recent_peers
+                            .iter_mut()
+                            .find(|p| p.peer_id == pid)
+                        {
                             if !alias.trim().is_empty() {
                                 p.alias = alias.trim().to_string();
                             }
@@ -709,39 +855,97 @@ impl RdeskApp {
             }
         }
 
-        // Detect top-edge hover for slim auto-hiding toolbar
+        // Reveal slim auto-hiding toolbar when cursor enters top 44px strip
         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-            if pos.y <= 48.0 {
+            if pos.y <= 44.0 {
                 vs.last_top_hover = Instant::now();
             }
         }
         let show_toolbar = !vs.connected
             || vs.toolbar_pinned
-            || vs.last_top_hover.elapsed() < Duration::from_secs(3);
+            || vs.last_top_hover.elapsed() < Duration::from_millis(2500);
 
         let mut disconnect_clicked = false;
+        let mut selected_monitor_change: Option<u32> = None;
+
         if show_toolbar {
             egui::TopBottomPanel::top("viewer_session_toolbar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(24, 28, 36, 235))
+                        .fill(egui::Color32::from_rgba_unmultiplied(22, 26, 34, 238))
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(format!("Remote: {}", vs.target_id));
-                        if let Some(t) = vs.transport {
-                            ui.label(format!("| {t}"));
-                        }
+                        let label = if vs.host_name.is_empty() {
+                            format!("{}", vs.target_id)
+                        } else {
+                            format!("{} ({})", vs.host_name, vs.target_id)
+                        };
+                        ui.strong(label);
+
+                        // Quality indicator
+                        let q_color = match (vs.rtt_ms, vs.current_fps) {
+                            (Some(rtt), fps) if rtt < 80 && fps >= 15.0 => {
+                                egui::Color32::from_rgb(80, 220, 120)
+                            }
+                            (Some(rtt), fps) if rtt < 180 && fps >= 6.0 => {
+                                egui::Color32::from_rgb(240, 195, 75)
+                            }
+                            _ if vs.connected => egui::Color32::from_rgb(235, 95, 95),
+                            _ => egui::Color32::GRAY,
+                        };
+                        let rtt_str = vs
+                            .rtt_ms
+                            .map(|r| format!("{r}ms"))
+                            .unwrap_or_else(|| "--".into());
+                        let trans_str = vs
+                            .transport
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| "Connecting".into());
+                        ui.colored_label(
+                            q_color,
+                            format!(
+                                "● {} | {:.0} fps | {} kbps | {}",
+                                rtt_str, vs.current_fps, vs.current_kbps, trans_str
+                            ),
+                        );
+
                         if let Some(peer) = &vs.peer {
-                            ui.monospace(format!("| SAS {}", peer.session_sas))
+                            ui.monospace(format!("SAS {}", peer.session_sas))
                                 .on_hover_text(format!("Identity Fingerprint: {}", peer.fingerprint));
                         }
-                        if let Some(rtt) = vs.rtt_ms {
-                            ui.label(format!("| {rtt} ms"));
+
+                        if !vs.monitors.is_empty() {
+                            let cur_label = vs
+                                .monitors
+                                .iter()
+                                .find(|m| m.index == vs.active_monitor)
+                                .map(|m| format!("Mon {} ({}x{})", m.index + 1, m.width, m.height))
+                                .unwrap_or_else(|| format!("Mon {}", vs.active_monitor + 1));
+                            egui::ComboBox::from_id_salt("monitor_select")
+                                .selected_text(cur_label)
+                                .show_ui(ui, |ui| {
+                                    for m in &vs.monitors {
+                                        let txt = format!(
+                                            "Monitor {} ({}x{})",
+                                            m.index + 1,
+                                            m.width,
+                                            m.height
+                                        );
+                                        if ui
+                                            .selectable_label(vs.active_monitor == m.index, txt)
+                                            .clicked()
+                                        {
+                                            selected_monitor_change = Some(m.index);
+                                        }
+                                    }
+                                });
                         }
+
                         ui.checkbox(&mut vs.view_only, "View-Only");
                         ui.checkbox(&mut vs.toolbar_pinned, "Pin");
+
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -760,30 +964,63 @@ impl RdeskApp {
                 });
         }
 
+        if let Some(new_mon) = selected_monitor_change {
+            if vs.active_monitor != new_mon {
+                vs.active_monitor = new_mon;
+                if let Some(sid) = vs.session_id {
+                    self.net
+                        .send_viewer_message(sid, SessionMessage::SelectMonitor { monitor_index: new_mon });
+                }
+            }
+        }
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(14, 16, 20)))
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 12, 16)))
             .show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(60.0);
-                        ui.heading(
-                            egui::RichText::new(&vs.status_text)
-                                .size(20.0)
-                                .color(egui::Color32::WHITE),
-                        );
-                        if let Some(peer) = &vs.peer {
-                            ui.add_space(8.0);
-                            ui.monospace(format!(
-                                "E2E Verified | Peer FP: {} | SAS: {}",
-                                peer.fingerprint, peer.session_sas
-                            ));
-                        }
-                        if vs.connected {
-                            ui.add_space(8.0);
-                            ui.weak("E2E encrypted channel established (screen streaming arrives in M2).");
-                        }
+                if let (Some(tex), Some([fw, fh])) = (&vs.screen_texture, vs.frame_size) {
+                    let avail = ui.available_size();
+                    let scale = (avail.x / fw as f32).min(avail.y / fh as f32).max(0.01);
+                    let draw_size = egui::vec2(fw as f32 * scale, fh as f32 * scale);
+                    let pad_x = ((avail.x - draw_size.x) * 0.5).max(0.0);
+                    let pad_y = ((avail.y - draw_size.y) * 0.5).max(0.0);
+                    let top_left = ui.min_rect().min + egui::vec2(pad_x, pad_y);
+                    let rect = egui::Rect::from_min_size(top_left, draw_size);
+                    ui.put(
+                        rect,
+                        egui::Image::from_texture((tex.id(), draw_size)),
+                    );
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(60.0);
+                            ui.heading(
+                                egui::RichText::new(&vs.status_text)
+                                    .size(20.0)
+                                    .color(egui::Color32::WHITE),
+                            );
+                            if let Some(peer) = &vs.peer {
+                                ui.add_space(8.0);
+                                ui.monospace(format!(
+                                    "E2E Verified | Peer FP: {} | SAS: {}",
+                                    peer.fingerprint, peer.session_sas
+                                ));
+                            }
+                        });
                     });
-                });
+                }
+
+                // Subtle edge hint when toolbar is auto-hidden
+                if !show_toolbar {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().center().x - 60.0, ui.min_rect().top()),
+                        egui::vec2(120.0, 6.0),
+                    );
+                    ui.painter().rect_filled(
+                        rect,
+                        3.0,
+                        egui::Color32::from_rgba_unmultiplied(180, 195, 220, 90),
+                    );
+                }
             });
 
         if disconnect_clicked {
@@ -804,7 +1041,7 @@ impl eframe::App for RdeskApp {
 
         if self.viewer_session.is_some() {
             self.render_viewer_session(ctx);
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(200));
         } else {
             self.render_main_screen(ctx);
         }
