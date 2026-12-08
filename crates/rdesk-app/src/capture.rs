@@ -1,3 +1,4 @@
+#[allow(unused_imports)]
 use anyhow::{anyhow, bail, Result};
 use rdesk_core::protocol::MonitorInfo;
 
@@ -718,7 +719,10 @@ pub use win_impl::{enumerate_monitors, ScreenCapturer};
 #[cfg(windows)]
 pub use win_impl::switch_to_input_desktop;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use crate::macos::{enumerate_monitors, ScreenCapturer};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     vec![MonitorInfo {
         index: 0,
