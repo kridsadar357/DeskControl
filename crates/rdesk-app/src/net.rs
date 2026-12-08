@@ -1826,7 +1826,94 @@ async fn run_host_incoming_session(
                 return;
             }
             shared.rate_limiter.lock().unwrap().record_success(&rl_key);
-            requested_permissions
+            if cfg.unattended_trusted_only && !cfg.trusted_peers.contains(&peer_info.peer_id) {
+                crate::audit::notify_audit(
+                    cfg.webhook_url.as_deref(),
+                    "UntrustedUnattendedDenied",
+                    &format!(
+                        "Blocked untrusted {} ({}) on unattended login",
+                        client_name, peer_info.peer_id
+                    ),
+                );
+                let _ = send_encrypted(
+                    &enc,
+                    &link.tx,
+                    &SessionMessage::AuthStatusUpdate {
+                        status: AuthStatus::Denied("peer ID is not in trusted allowlist".into()),
+                        permissions: requested_permissions,
+                        monitors: Vec::new(),
+                        host_name,
+                        host_os,
+                    },
+                )
+                .await;
+                return;
+            }
+            if cfg.require_consent_for_unattended {
+                let _ = send_encrypted(
+                    &enc,
+                    &link.tx,
+                    &SessionMessage::AuthStatusUpdate {
+                        status: AuthStatus::WaitingHostConsent,
+                        permissions: requested_permissions,
+                        monitors: Vec::new(),
+                        host_name: host_name.clone(),
+                        host_os: host_os.clone(),
+                    },
+                )
+                .await;
+
+                let (dec_tx, dec_rx) = oneshot::channel();
+                shared
+                    .pending_consents
+                    .write()
+                    .await
+                    .insert(session_id, dec_tx);
+
+                let _ = host_tx.send(HostEvent::ConsentRequested(PendingConsentRequest {
+                    session_id,
+                    peer_id: peer_info.peer_id,
+                    client_name: client_name.clone(),
+                    fingerprint: peer_info.fingerprint.clone(),
+                    session_sas: peer_info.session_sas.clone(),
+                    otp_verified: true,
+                    requested_permissions,
+                }));
+                repaint();
+
+                let decision = tokio::time::timeout(Duration::from_secs(60), dec_rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_else(|| ConsentDecision::Deny("unattended approval timed out".into()));
+                shared.pending_consents.write().await.remove(&session_id);
+
+                match decision {
+                    ConsentDecision::Accept(perms) => perms,
+                    ConsentDecision::Deny(reason) => {
+                        crate::audit::notify_audit(
+                            cfg.webhook_url.as_deref(),
+                            "AuthDenied",
+                            &format!("Denied {} ({}): {}", client_name, peer_info.peer_id, reason),
+                        );
+                        let _ = send_encrypted(
+                            &enc,
+                            &link.tx,
+                            &SessionMessage::AuthStatusUpdate {
+                                status: AuthStatus::Denied(reason),
+                                permissions: requested_permissions,
+                                monitors: Vec::new(),
+                                host_name,
+                                host_os,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            } else {
+                requested_permissions
+            }
         }
         AuthMode::Attended => {
             let otp_verified = if cfg.require_otp_for_attended {

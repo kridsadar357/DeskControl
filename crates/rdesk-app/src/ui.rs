@@ -465,6 +465,9 @@ pub struct RdeskApp {
     settings_device_name: String,
     settings_require_otp: bool,
     settings_unattended_enabled: bool,
+    settings_unattended_trusted_only: bool,
+    settings_require_consent_unattended: bool,
+    settings_trusted_id_input: String,
     settings_new_password: String,
     settings_check_updates: bool,
     settings_update_url: String,
@@ -483,6 +486,7 @@ pub struct RdeskApp {
     // Host security state
     pending_consents: Vec<PendingConsentRequest>,
     consent_permissions: HashMap<u64, SessionPermissions>,
+    consent_trust_peer: HashSet<u64>,
     active_host_sessions: Vec<ActiveHostSessionInfo>,
     host_chats: HashMap<u64, Vec<ChatMessage>>,
     host_chat_drafts: HashMap<u64, String>,
@@ -551,6 +555,9 @@ impl RdeskApp {
             settings_device_name: config.device_name.clone(),
             settings_require_otp: config.require_otp_for_attended,
             settings_unattended_enabled: config.unattended_enabled,
+            settings_unattended_trusted_only: config.unattended_trusted_only,
+            settings_require_consent_unattended: config.require_consent_for_unattended,
+            settings_trusted_id_input: String::new(),
             settings_check_updates: config.check_updates,
             settings_update_url: config.update_manifest_url.clone(),
             settings_webhook_url: config.webhook_url.clone().unwrap_or_default(),
@@ -591,6 +598,7 @@ impl RdeskApp {
             update_checking: false,
             pending_consents: Vec::new(),
             consent_permissions: HashMap::new(),
+            consent_trust_peer: HashSet::new(),
             active_host_sessions: Vec::new(),
             host_chats: HashMap::new(),
             host_chat_drafts: HashMap::new(),
@@ -1379,6 +1387,21 @@ impl RdeskApp {
                     ui.checkbox(&mut perms.allow_clipboard, "Allow clipboard sync");
                     ui.checkbox(&mut perms.allow_file_transfer, "Allow file transfer");
                     ui.checkbox(&mut perms.allow_audio, "Allow audio streaming");
+                    ui.add_space(6.0);
+                    let mut trust_now = self.consent_trust_peer.contains(&req.session_id);
+                    if ui
+                        .checkbox(
+                            &mut trust_now,
+                            format!("Trust {} for unattended access", req.peer_id),
+                        )
+                        .changed()
+                    {
+                        if trust_now {
+                            self.consent_trust_peer.insert(req.session_id);
+                        } else {
+                            self.consent_trust_peer.remove(&req.session_id);
+                        }
+                    }
                 });
 
                 ui.add_space(12.0);
@@ -1415,6 +1438,13 @@ impl RdeskApp {
                 .consent_permissions
                 .remove(&req.session_id)
                 .unwrap_or(req.requested_permissions);
+            if self.consent_trust_peer.remove(&req.session_id)
+                && !self.config.trusted_peers.contains(&req.peer_id)
+            {
+                self.config.trusted_peers.push(req.peer_id);
+                let _ = save_config(&self.data_dir, &self.config);
+                self.net.update_config(self.config.clone());
+            }
             self.pending_consents.remove(0);
             if self.service_active {
                 if let Some(tx) = &self.service_ipc_cmd_tx {
@@ -1429,6 +1459,7 @@ impl RdeskApp {
             }
         } else if denied {
             self.consent_permissions.remove(&req.session_id);
+            self.consent_trust_peer.remove(&req.session_id);
             self.pending_consents.remove(0);
             let decision = ConsentDecision::Deny("rejected by host user".into());
             if self.service_active {
@@ -1556,6 +1587,43 @@ impl RdeskApp {
                                 &mut self.settings_unattended_enabled,
                                 "Enable unattended access with permanent password",
                             );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.settings_unattended_trusted_only,
+                                "Only allow Trusted Peers for unattended access",
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.settings_require_consent_unattended,
+                                "Require desktop Accept confirmation even for unattended",
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "Trusted Peers: {}",
+                                    self.config.trusted_peers.len()
+                                ));
+                                ui.add_sized(
+                                    [130.0, 26.0],
+                                    egui::TextEdit::singleline(&mut self.settings_trusted_id_input)
+                                        .hint_text("Peer ID to trust"),
+                                );
+                                if ui.button("Add Trust").clicked() {
+                                    if let Ok(pid) = self.settings_trusted_id_input.trim().parse::<PeerId>() {
+                                        if !self.config.trusted_peers.contains(&pid) {
+                                            self.config.trusted_peers.push(pid);
+                                        }
+                                        self.settings_trusted_id_input.clear();
+                                        self.settings_status = Some(format!("Trusted {pid}"));
+                                    } else {
+                                        self.settings_status = Some("Invalid Peer ID.".into());
+                                    }
+                                }
+                                if !self.config.trusted_peers.is_empty() && ui.button("Clear").clicked() {
+                                    self.config.trusted_peers.clear();
+                                    self.settings_status = Some("Cleared trusted peers.".into());
+                                }
+                            });
                             ui.add_space(12.0);
                             ui.label(if self.config.unattended_password_hash.is_some() {
                                 "Permanent Unattended Password (currently configured)"
@@ -1844,6 +1912,9 @@ impl RdeskApp {
                             }
                             self.config.require_otp_for_attended = self.settings_require_otp;
                             self.config.unattended_enabled = self.settings_unattended_enabled;
+                            self.config.unattended_trusted_only = self.settings_unattended_trusted_only;
+                            self.config.require_consent_for_unattended =
+                                self.settings_require_consent_unattended;
                             self.config.check_updates = self.settings_check_updates;
                             self.config.update_manifest_url =
                                 self.settings_update_url.trim().to_string();
@@ -1852,13 +1923,20 @@ impl RdeskApp {
 
                             let mut err = None;
                             if !self.settings_new_password.is_empty() {
-                                match hash_password(&self.settings_new_password) {
-                                    Ok(h) => {
-                                        self.config.unattended_password_hash = Some(h);
-                                        self.settings_new_password.clear();
-                                    }
-                                    Err(e) => {
-                                        err = Some(format!("Password hash error: {e}"));
+                                if self.settings_new_password.chars().count() < 8 {
+                                    err = Some(
+                                        "Unattended password must be at least 8 characters."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    match hash_password(&self.settings_new_password) {
+                                        Ok(h) => {
+                                            self.config.unattended_password_hash = Some(h);
+                                            self.settings_new_password.clear();
+                                        }
+                                        Err(e) => {
+                                            err = Some(format!("Password hash error: {e}"));
+                                        }
                                     }
                                 }
                             }

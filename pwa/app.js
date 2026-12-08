@@ -962,6 +962,18 @@ function handleFileMessage(f) {
       filesStatusEl.textContent = 'Tap a folder to open, or Download a file.';
     }
     renderRemoteFiles();
+  } else if (f.type === 'QueryResume') {
+    // Host queries whether viewer already has a partial download; PWA starts fresh at offset 0.
+    sendSession({
+      type: 'File',
+      file: {
+        type: 'ResumeStatus',
+        transferId: f.transferId,
+        existingOffset: 0,
+        accepted: true,
+        error: null,
+      },
+    });
   } else if (f.type === 'Offer' && f.direction === 'HostToViewer') {
     session.downloads.set(f.transferId, { fileName: f.fileName, totalSize: f.totalSize, chunks: [], received: 0 });
     filesStatusEl.textContent = `Downloading ${f.fileName}...`;
@@ -1072,9 +1084,10 @@ fileUploadInput.onchange = async () => {
     },
   });
   const CHUNK = 32768;
-  for (let off = 0; off < bytes.length; off += CHUNK) {
+  for (let off = 0, idx = 0; off < bytes.length; off += CHUNK, idx++) {
     const slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
     sendSession({ type: 'File', file: { type: 'Chunk', transferId: tid, offset: off, data: slice } });
+    if (idx % 16 === 15) await new Promise((r) => setTimeout(r, 2));
   }
   sendSession({ type: 'File', file: { type: 'Complete', transferId: tid, sha256: hash } });
   filesStatusEl.textContent = `Uploaded ${file.name}!`;

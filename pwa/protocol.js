@@ -450,6 +450,13 @@ function encodeFileMessage(w, f) {
       w.u64(f.reqId);
       w.optStr(f.path ?? null);
       break;
+    case 'ResumeStatus':
+      w.u32(3);
+      w.u64(f.transferId);
+      w.u64(f.existingOffset || 0);
+      w.bool(f.accepted !== false);
+      w.optStr(f.error ?? null);
+      break;
     case 'Offer':
       w.u32(4);
       w.u64(f.transferId);
@@ -512,6 +519,15 @@ function decodeFileMessage(r) {
       const error = r.optStr();
       return { type: 'ListDirResponse', reqId, currentPath, entries, error };
     }
+    case 2: // QueryResume
+      return {
+        type: 'QueryResume',
+        transferId: r.u64(),
+        direction: r.u32() === 1 ? 'HostToViewer' : 'ViewerToHost',
+        targetPath: r.str(),
+        totalSize: r.u64(),
+        sha256: new Uint8Array(r.fixedBytes(32)),
+      };
     case 4: // Offer
       return {
         type: 'Offer',
