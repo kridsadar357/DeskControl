@@ -109,6 +109,9 @@ impl RelayServer {
         }
 
         if head.starts_with("GET ") && !head_lower.contains("upgrade: websocket") {
+            // Consume the peeked request so closing after the response doesn't send a TCP RST.
+            let mut sink = vec![0u8; n];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut sink).await;
             let req_path = head
                 .lines()
                 .next()
@@ -117,10 +120,23 @@ impl RelayServer {
                 .split('?')
                 .next()
                 .unwrap_or("/");
-            if req_path == "/update.json" {
-                let bytes = match tokio::fs::read("/app/downloads/update.json").await {
+            // Per-platform update manifests: Windows keeps /update.json (installed copies
+            // already poll it); macOS uses /update-macos.json.
+            let manifest = match req_path {
+                "/update.json" => Some((
+                    "/app/downloads/update.json",
+                    &br#"{"version":"0.1.1","notes":"DeskControl v0.1.1","download_url":"https://rdesk-relay.riki-api.online/downloads/rdesk.exe"}"#[..],
+                )),
+                "/update-macos.json" => Some((
+                    "/app/downloads/update-macos.json",
+                    &br#"{"version":"0.1.1","notes":"DeskControl v0.1.1 for macOS","download_url":"https://rdesk-relay.riki-api.online/downloads/DeskControl-macos.dmg"}"#[..],
+                )),
+                _ => None,
+            };
+            if let Some((file, fallback)) = manifest {
+                let bytes = match tokio::fs::read(file).await {
                     Ok(b) => b,
-                    Err(_) => br#"{"version":"0.1.1","notes":"DeskControl v0.1.1","download_url":"https://rdesk-relay.riki-api.online/downloads/rdesk.exe"}"#.to_vec(),
+                    Err(_) => fallback.to_vec(),
                 };
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nConnection: close\r\n\r\n",

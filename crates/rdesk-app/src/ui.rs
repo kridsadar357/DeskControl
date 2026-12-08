@@ -2796,9 +2796,12 @@ impl RdeskApp {
                                                         .color(egui::Color32::WHITE),
                                                     )
                                                     .fill(egui::Color32::from_rgb(22, 163, 74));
-                                                    if ui
-                                                        .add_enabled(!self.self_updating, inst_btn)
-                                                        .clicked()
+                                                    // In-place install only exists for the Windows .exe;
+                                                    // other platforms download the installer instead.
+                                                    if cfg!(windows)
+                                                        && ui
+                                                            .add_enabled(!self.self_updating, inst_btn)
+                                                            .clicked()
                                                     {
                                                         self.self_updating = true;
                                                         let url = info.download_url.clone();

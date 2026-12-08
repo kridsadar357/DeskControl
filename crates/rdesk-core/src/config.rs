@@ -86,7 +86,7 @@ impl Default for AppConfig {
             audio_enabled: false,
             device_name: host,
             check_updates: true,
-            update_manifest_url: "https://rdesk-relay.riki-api.online/update.json".to_string(),
+            update_manifest_url: default_update_manifest_url().to_string(),
             webhook_url: None,
             recent_peers: Vec::new(),
         }
@@ -166,15 +166,35 @@ pub fn load_or_create_identity(dir: &Path) -> Result<IdentityKeys> {
     Ok(keys)
 }
 
+/// Update manifest for Windows builds (`rdesk.exe`, in-place self-update).
+/// Kept at `/update.json` so already-installed Windows copies keep working.
+pub const UPDATE_URL_WINDOWS: &str = "https://rdesk-relay.riki-api.online/update.json";
+/// Update manifest for macOS builds (`DeskControl-macos.dmg`, manual install).
+pub const UPDATE_URL_MACOS: &str = "https://rdesk-relay.riki-api.online/update-macos.json";
+
+/// The update manifest URL for the platform this binary was built for.
+pub fn default_update_manifest_url() -> &'static str {
+    if cfg!(target_os = "macos") {
+        UPDATE_URL_MACOS
+    } else {
+        UPDATE_URL_WINDOWS
+    }
+}
+
 pub fn load_config(dir: &Path) -> AppConfig {
     let path = dir.join("config.json");
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            if cfg.update_manifest_url.trim().is_empty()
-                || cfg.update_manifest_url == "https://api.github.com/repos/tardev/rdesk/releases/latest"
+            // Empty / legacy GitHub URL, or another platform's default manifest
+            // (e.g. a Mac still pointing at the Windows update.json) → this platform's default.
+            let url = cfg.update_manifest_url.trim();
+            let is_other_default = (url == UPDATE_URL_WINDOWS || url == UPDATE_URL_MACOS)
+                && url != default_update_manifest_url();
+            if url.is_empty()
+                || url == "https://api.github.com/repos/tardev/rdesk/releases/latest"
+                || is_other_default
             {
-                cfg.update_manifest_url =
-                    "https://rdesk-relay.riki-api.online/update.json".to_string();
+                cfg.update_manifest_url = default_update_manifest_url().to_string();
                 let _ = save_config(dir, &cfg);
             }
             return cfg;
@@ -191,4 +211,30 @@ pub fn save_config(dir: &Path, cfg: &AppConfig) -> Result<()> {
     let json = serde_json::to_string_pretty(cfg)?;
     fs::write(path, json)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod update_url_tests {
+    use super::*;
+
+    #[test]
+    fn other_platforms_default_manifest_is_migrated() {
+        let dir = std::env::temp_dir().join(format!("rdesk-cfg-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let other = if default_update_manifest_url() == UPDATE_URL_MACOS {
+            UPDATE_URL_WINDOWS
+        } else {
+            UPDATE_URL_MACOS
+        };
+        let mut cfg = AppConfig::default();
+        cfg.update_manifest_url = other.to_string();
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(load_config(&dir).update_manifest_url, default_update_manifest_url());
+
+        // A custom URL chosen by the user is left alone.
+        cfg.update_manifest_url = "https://example.com/my-manifest.json".into();
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(load_config(&dir).update_manifest_url, "https://example.com/my-manifest.json");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

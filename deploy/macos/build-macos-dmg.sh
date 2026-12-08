@@ -89,5 +89,16 @@ hdiutil create -volname "DeskControl" -srcfolder "$STAGE" -ov -format UDZO "$DMG
 rm -rf "$STAGE"
 [[ "$SIGN_ID" != "-" ]] && codesign --sign "$SIGN_ID" "$DMG"
 
+# macOS update manifest (served at /update-macos.json; Windows uses update.json).
+DOWNLOAD_BASE="${DOWNLOAD_BASE:-https://rdesk-relay.riki-api.online/downloads}"
+cat > "$PKG/update-macos.json" <<JSON
+{
+  "version": "${VERSION}",
+  "notes": "DeskControl v${VERSION} for macOS",
+  "download_url": "${DOWNLOAD_BASE}/DeskControl-macos.dmg"
+}
+JSON
+
 echo "Built $APP"
 echo "Built $DMG ($(du -h "$DMG" | cut -f1))"
+echo "Built $PKG/update-macos.json"
