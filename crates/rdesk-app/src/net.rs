@@ -104,6 +104,7 @@ pub enum ViewerEvent {
 #[derive(Debug, Clone)]
 pub enum HostEvent {
     RelayStatusChanged(RelayStatus),
+    PeersStatus(Vec<PeerId>),
     OtpRotated(String),
     ConsentRequested(PendingConsentRequest),
     SessionStarted(ActiveHostSessionInfo),
@@ -173,6 +174,7 @@ enum NetCommand {
         session_id: u64,
     },
     DisconnectAllHostSessions,
+    CheckPeers(Vec<PeerId>),
 }
 
 #[allow(dead_code)]
@@ -261,10 +263,15 @@ impl NetworkEngineHandle {
     pub fn disconnect_all_host_sessions(&self) {
         let _ = self.cmd_tx.try_send(NetCommand::DisconnectAllHostSessions);
     }
+    pub fn check_peers(&self, peer_ids: Vec<PeerId>) {
+        let _ = self.cmd_tx.try_send(NetCommand::CheckPeers(peer_ids));
+    }
 }
 
 struct SharedState {
     identity: IdentityKeys,
+    relay_identity: IdentityKeys,
+    viewer_only_relay: bool,
     config: RwLock<AppConfig>,
     current_otp: RwLock<String>,
     rate_limiter: StdMutex<AuthRateLimiter>,
@@ -302,11 +309,40 @@ pub fn spawn_network_engine(
     viewer_events_tx: mpsc::UnboundedSender<ViewerEvent>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
 ) -> NetworkEngineHandle {
+    spawn_network_engine_with_mode(
+        rt,
+        identity,
+        initial_config,
+        initial_otp,
+        host_events_tx,
+        viewer_events_tx,
+        repaint_cb,
+        false,
+    )
+}
+
+pub fn spawn_network_engine_with_mode(
+    rt: &tokio::runtime::Handle,
+    identity: IdentityKeys,
+    initial_config: AppConfig,
+    initial_otp: String,
+    host_events_tx: mpsc::UnboundedSender<HostEvent>,
+    viewer_events_tx: mpsc::UnboundedSender<ViewerEvent>,
+    repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    viewer_only_relay: bool,
+) -> NetworkEngineHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(256);
     let viewer_files = crate::files::FileTransferManager::new();
+    let relay_identity = if viewer_only_relay {
+        IdentityKeys::generate()
+    } else {
+        identity.clone()
+    };
 
     let shared = Arc::new(SharedState {
         identity,
+        relay_identity,
+        viewer_only_relay,
         config: RwLock::new(initial_config.clone()),
         current_otp: RwLock::new(initial_otp),
         rate_limiter: StdMutex::new(AuthRateLimiter::default()),
@@ -554,6 +590,13 @@ pub fn spawn_network_engine(
                         }
                     }
                 }
+                NetCommand::CheckPeers(peer_ids) => {
+                    if !peer_ids.is_empty() {
+                        if let Some(relay) = shared.relay_tx.read().await.clone() {
+                            let _ = relay.send(RelayMessage::CheckPeers { peer_ids }).await;
+                        }
+                    }
+                }
                 NetCommand::DisconnectAllHostSessions => {
                     let mut map = shared.active_host_sessions.write().await;
                     for (_, mut ctrl) in map.drain() {
@@ -650,11 +693,11 @@ async fn run_relay_connection(
 
     let cands = current_candidates(&shared).await;
     let reg = RelayMessage::RegisterPeer {
-        peer_id: shared.identity.peer_id,
-        id_salt: shared.identity.id_salt,
-        ed25519_pk: shared.identity.ed25519_public,
-        x25519_pk: shared.identity.x25519_public,
-        signature: shared.identity.sign_registration(&nonce),
+        peer_id: shared.relay_identity.peer_id,
+        id_salt: shared.relay_identity.id_salt,
+        ed25519_pk: shared.relay_identity.ed25519_public,
+        x25519_pk: shared.relay_identity.x25519_public,
+        signature: shared.relay_identity.sign_registration(&nonce),
         local_candidates: cands,
     };
     if let Ok(bytes) = encode_versioned(&reg) {
@@ -762,13 +805,17 @@ async fn handle_relay_inbound(
                 let _ = waiter.send(Err(anyhow!("{reason}")));
             }
         }
+        RelayMessage::PeersStatus { online } => {
+            let _ = host_tx.send(HostEvent::PeersStatus(online));
+            repaint();
+        }
         RelayMessage::IncomingConnection {
             session_id,
             from_id,
             direct_candidates,
             ..
         } => {
-            let allow = shared.config.read().await.allow_incoming;
+            let allow = !shared.viewer_only_relay && shared.config.read().await.allow_incoming;
             if !allow {
                 let _ = relay_tx
                     .send(RelayMessage::CloseSession {
@@ -1200,7 +1247,7 @@ async fn run_viewer_connect(
 
     // 1. Try Direct LAN TCP candidates in parallel
     if !ack.direct_candidates.tcp_addrs.is_empty() {
-        let my_id = shared.identity.peer_id.0;
+        let my_id = shared.relay_identity.peer_id.0;
         let mut futs = Vec::new();
         for addr in ack.direct_candidates.tcp_addrs.iter().copied() {
             futs.push(tokio::spawn(async move {
@@ -1277,7 +1324,7 @@ async fn run_viewer_connect(
     // Execute Noise_XX initiator handshake
     let mut hs = match NoiseHandshake::new(
         NoiseRole::Initiator,
-        shared.identity.clone(),
+        shared.relay_identity.clone(),
         Some(target_id),
     ) {
         Ok(h) => h,

@@ -277,6 +277,22 @@ impl RelayServer {
                     let _ = tx.try_send(pong);
                 }
             }
+            RelayMessage::CheckPeers { peer_ids } => {
+                let (tx, online) = {
+                    let reg = self.state.read().await;
+                    let tx = reg.peers.get(&from_id).map(|p| p.tx.clone());
+                    let online: Vec<PeerId> = peer_ids
+                        .into_iter()
+                        .take(64)
+                        .filter(|pid| reg.peers.contains_key(pid))
+                        .collect();
+                    (tx, online)
+                };
+                if let Some(tx) = tx {
+                    let reply = encode_versioned(&RelayMessage::PeersStatus { online })?;
+                    let _ = tx.try_send(reply);
+                }
+            }
             RelayMessage::ConnectRequest {
                 request_id,
                 target_id,

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,11 @@ use crate::files::{
 };
 use crate::input::{egui_key_to_vk, filter_printable_text, is_non_text_key};
 use crate::service::{is_service_installed_and_running, launch_elevated_service_action};
-use crate::updater::{check_for_updates, UpdateCheckResult, UpdateInfo, CURRENT_VERSION};
+use crate::tray::TrayAction;
+use crate::updater::{
+    check_for_updates, download_and_schedule_self_update, UpdateCheckResult, UpdateInfo,
+    CURRENT_VERSION,
+};
 use crate::net::{
     ActiveHostSessionInfo, ConsentDecision, HostEvent, NetworkEngineHandle, PendingConsentRequest,
     RelayStatus, TransportKind, ViewerEvent,
@@ -358,6 +363,9 @@ pub struct ViewerSessionState {
     audio_player: Option<ViewerAudioPlayer>,
     block_remote_input: bool,
     blank_remote_screen: bool,
+    fullscreen: bool,
+    scale_one_to_one: bool,
+    quality_preset: QualityPreset,
 }
 
 pub struct PendingReconnect {
@@ -391,8 +399,13 @@ pub struct RdeskApp {
     // Address book / recent alias editing
     editing_alias_for: Option<PeerId>,
     alias_draft: String,
+    editing_mac_for: Option<PeerId>,
+    mac_draft: String,
     recent_filter: RecentFilter,
     recent_search: String,
+    online_peers: HashSet<PeerId>,
+    last_presence_check: Instant,
+    wol_status: Option<(String, Instant)>,
 
     // Settings dialog
     show_settings: bool,
@@ -426,10 +439,17 @@ pub struct RdeskApp {
     open_host_chat: Option<u64>,
     host_next_chat_id: u64,
 
-    // Viewer session state
-    viewer_session: Option<ViewerSessionState>,
+    // Viewer session state (multi-tab)
+    viewer_sessions: Vec<ViewerSessionState>,
+    active_viewer_tab: Option<usize>,
     pending_reconnect: Option<PendingReconnect>,
     service_status_cache: Option<(Instant, bool, bool)>,
+    service_active: bool,
+    tray_rx: Option<std_mpsc::Receiver<TrayAction>>,
+    allow_quit: bool,
+    self_update_tx: mpsc::UnboundedSender<Result<bool, String>>,
+    self_update_rx: mpsc::UnboundedReceiver<Result<bool, String>>,
+    self_updating: bool,
 }
 
 impl RdeskApp {
@@ -455,6 +475,7 @@ impl RdeskApp {
             });
 
         let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let (self_update_tx, self_update_rx) = mpsc::unbounded_channel();
         if config.check_updates {
             let url = config.update_manifest_url.clone();
             let tx = update_tx.clone();
@@ -492,8 +513,13 @@ impl RdeskApp {
             relay_status: RelayStatus::Connecting,
             editing_alias_for: None,
             alias_draft: String::new(),
+            editing_mac_for: None,
+            mac_draft: String::new(),
             recent_filter: RecentFilter::All,
             recent_search: String::new(),
+            online_peers: HashSet::new(),
+            last_presence_check: Instant::now() - Duration::from_secs(30),
+            wol_status: None,
             show_settings: false,
             settings_tab: SettingsTab::Network,
             settings_new_password: String::new(),
@@ -513,10 +539,26 @@ impl RdeskApp {
             host_chat_unread: HashMap::new(),
             open_host_chat: None,
             host_next_chat_id: 1,
-            viewer_session: None,
+            viewer_sessions: Vec::new(),
+            active_viewer_tab: None,
             pending_reconnect: None,
             service_status_cache: None,
+            service_active: false,
+            tray_rx: None,
+            allow_quit: false,
+            self_update_tx,
+            self_update_rx,
+            self_updating: false,
         }
+    }
+
+    pub fn set_tray_and_service(
+        &mut self,
+        tray_rx: std_mpsc::Receiver<TrayAction>,
+        service_active: bool,
+    ) {
+        self.tray_rx = Some(tray_rx);
+        self.service_active = service_active;
     }
 
     pub fn set_initial_remote_id(&mut self, id: String) {
@@ -524,6 +566,41 @@ impl RdeskApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.self_update_rx.try_recv() {
+            self.self_updating = false;
+            match res {
+                Ok(true) => {
+                    self.allow_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(false) => {
+                    if let Some(info) = &self.update_available {
+                        let _ = webbrowser::open(&info.download_url);
+                    }
+                    self.update_check_status =
+                        Some("Opened download page in browser.".into());
+                }
+                Err(e) => {
+                    self.update_check_status = Some(format!("Update failed: {e}"));
+                }
+            }
+        }
+
+        if matches!(self.relay_status, RelayStatus::Online { .. })
+            && !self.config.recent_peers.is_empty()
+            && self.last_presence_check.elapsed() >= Duration::from_secs(10)
+        {
+            self.last_presence_check = Instant::now();
+            let ids: Vec<PeerId> = self
+                .config
+                .recent_peers
+                .iter()
+                .take(64)
+                .map(|p| p.peer_id)
+                .collect();
+            self.net.check_peers(ids);
+        }
+
         while let Ok((manual, res)) = self.update_rx.try_recv() {
             self.update_checking = false;
             match res {
@@ -550,6 +627,10 @@ impl RdeskApp {
             match ev {
                 HostEvent::RelayStatusChanged(st) => {
                     self.relay_status = st;
+                    self.last_presence_check = Instant::now() - Duration::from_secs(10);
+                }
+                HostEvent::PeersStatus(online) => {
+                    self.online_peers = online.into_iter().collect();
                 }
                 HostEvent::OtpRotated(new_otp) => {
                     self.otp = new_otp;
@@ -593,68 +674,85 @@ impl RdeskApp {
             match ev {
                 ViewerEvent::Connecting { target_id, stage } => {
                     self.connect_error = None;
-                    let init_local_dir = default_download_dir().to_string_lossy().to_string();
-                    let (ldir, lentries, _) = list_directory(Some(&init_local_dir));
-                    self.viewer_session = Some(ViewerSessionState {
-                        session_id: None,
-                        target_id,
-                        status_text: stage,
-                        waiting_consent: false,
-                        connected: false,
-                        peer: None,
-                        transport: None,
-                        permissions: SessionPermissions::default(),
-                        monitors: Vec::new(),
-                        active_monitor: 0,
-                        host_name: String::new(),
-                        host_os: String::new(),
-                        rtt_ms: None,
-                        last_ping_sent: Instant::now(),
-                        toolbar_pinned: false,
-                        last_top_hover: Instant::now(),
-                        view_only: true,
-                        video_pipe: None,
-                        screen_texture: None,
-                        frame_size: None,
-                        rx_bytes_accum: 0,
-                        decoded_frames_accum: 0,
-                        stats_window_start: Instant::now(),
-                        current_fps: 0.0,
-                        current_kbps: 0,
-                        last_mouse_sent: Instant::now(),
-                        last_mouse_pos: None,
-                        mouse_buttons_down: 0,
-                        prev_ctrl: false,
-                        prev_alt: false,
-                        prev_shift: false,
-                        sticky_win: false,
-                        clipboard: None,
-                        show_file_manager: false,
-                        local_dir: ldir,
-                        local_entries: lentries,
-                        local_selected: None,
-                        remote_dir: String::new(),
-                        remote_entries: Vec::new(),
-                        remote_selected: None,
-                        remote_dir_error: None,
-                        next_list_req_id: 1,
-                        show_chat: false,
-                        chat_messages: Vec::new(),
-                        chat_draft: String::new(),
-                        chat_unread: 0,
-                        next_chat_id: 1,
-                        audio_enabled: self.config.audio_enabled,
-                        audio_player: None,
-                        block_remote_input: false,
-                        blank_remote_screen: false,
-                    });
+                    if let Some(idx) = self
+                        .viewer_sessions
+                        .iter()
+                        .position(|s| s.target_id == target_id && !s.connected)
+                    {
+                        self.viewer_sessions[idx].status_text = stage;
+                        self.active_viewer_tab = Some(idx);
+                    } else {
+                        let init_local_dir = default_download_dir().to_string_lossy().to_string();
+                        let (ldir, lentries, _) = list_directory(Some(&init_local_dir));
+                        self.viewer_sessions.push(ViewerSessionState {
+                            session_id: None,
+                            target_id,
+                            status_text: stage,
+                            waiting_consent: false,
+                            connected: false,
+                            peer: None,
+                            transport: None,
+                            permissions: SessionPermissions::default(),
+                            monitors: Vec::new(),
+                            active_monitor: 0,
+                            host_name: String::new(),
+                            host_os: String::new(),
+                            rtt_ms: None,
+                            last_ping_sent: Instant::now(),
+                            toolbar_pinned: false,
+                            last_top_hover: Instant::now(),
+                            view_only: true,
+                            video_pipe: None,
+                            screen_texture: None,
+                            frame_size: None,
+                            rx_bytes_accum: 0,
+                            decoded_frames_accum: 0,
+                            stats_window_start: Instant::now(),
+                            current_fps: 0.0,
+                            current_kbps: 0,
+                            last_mouse_sent: Instant::now(),
+                            last_mouse_pos: None,
+                            mouse_buttons_down: 0,
+                            prev_ctrl: false,
+                            prev_alt: false,
+                            prev_shift: false,
+                            sticky_win: false,
+                            clipboard: None,
+                            show_file_manager: false,
+                            local_dir: ldir,
+                            local_entries: lentries,
+                            local_selected: None,
+                            remote_dir: String::new(),
+                            remote_entries: Vec::new(),
+                            remote_selected: None,
+                            remote_dir_error: None,
+                            next_list_req_id: 1,
+                            show_chat: false,
+                            chat_messages: Vec::new(),
+                            chat_draft: String::new(),
+                            chat_unread: 0,
+                            next_chat_id: 1,
+                            audio_enabled: self.config.audio_enabled,
+                            audio_player: None,
+                            block_remote_input: false,
+                            blank_remote_screen: false,
+                            fullscreen: false,
+                            scale_one_to_one: false,
+                            quality_preset: self.config.quality_preset,
+                        });
+                        self.active_viewer_tab = Some(self.viewer_sessions.len() - 1);
+                    }
                 }
                 ViewerEvent::WaitingHostConsent {
                     session_id,
                     peer,
                     transport,
                 } => {
-                    if let Some(vs) = &mut self.viewer_session {
+                    if let Some(vs) = self
+                        .viewer_sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == Some(session_id) || (s.session_id.is_none() && s.target_id == peer.peer_id))
+                    {
                         vs.session_id = Some(session_id);
                         vs.peer = Some(peer);
                         vs.transport = Some(transport);
@@ -678,7 +776,11 @@ impl RdeskApp {
                         Some(peer.fingerprint.clone()),
                     );
                     let _ = save_config(&self.data_dir, &self.config);
-                    if let Some(vs) = &mut self.viewer_session {
+                    if let Some(vs) = self
+                        .viewer_sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == Some(session_id) || (s.session_id.is_none() && s.target_id == peer.peer_id))
+                    {
                         vs.session_id = Some(session_id);
                         vs.peer = Some(peer);
                         vs.transport = Some(transport);
@@ -728,57 +830,80 @@ impl RdeskApp {
                     }
                 }
                 ViewerEvent::Message { session_id, msg } => {
-                    if let Some(vs) = &mut self.viewer_session {
-                        if vs.session_id == Some(session_id) {
-                            match msg {
-                                SessionMessage::Pong { ts_ms } => {
-                                    let now = chrono::Utc::now().timestamp_millis() as u64;
-                                    vs.rtt_ms = Some(now.saturating_sub(ts_ms) as u32);
-                                }
-                                SessionMessage::VideoFrame(pkt) => {
-                                    vs.rx_bytes_accum += pkt.data.len() as u64;
-                                    if let Some(pipe) = &vs.video_pipe {
-                                        let _ = pipe.pkt_tx.send(pkt);
-                                    }
-                                }
-                                SessionMessage::Clipboard(payload) => {
-                                    if vs.permissions.allow_clipboard {
-                                        if let Some(cb) = &vs.clipboard {
-                                            cb.apply_remote(&payload);
-                                        }
-                                    }
-                                }
-                                SessionMessage::File(FileMessage::ListDirResponse {
-                                    current_path,
-                                    entries,
-                                    error,
-                                    ..
-                                }) => {
-                                    vs.remote_dir = current_path;
-                                    vs.remote_entries = entries;
-                                    vs.remote_selected = None;
-                                    vs.remote_dir_error = error;
-                                }
-                                SessionMessage::Chat(c) => {
-                                    vs.chat_messages.push(c);
-                                    if !vs.show_chat {
-                                        vs.chat_unread += 1;
-                                    }
-                                }
-                                SessionMessage::Audio(pkt) => {
-                                    if vs.audio_enabled && vs.permissions.allow_audio {
-                                        if let Some(player) = &vs.audio_player {
-                                            player.enqueue(pkt);
-                                        }
-                                    }
-                                }
-                                _ => {}
+                    if let Some(vs) = self
+                        .viewer_sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == Some(session_id))
+                    {
+                        match msg {
+                            SessionMessage::Pong { ts_ms } => {
+                                let now = chrono::Utc::now().timestamp_millis() as u64;
+                                vs.rtt_ms = Some(now.saturating_sub(ts_ms) as u32);
                             }
+                            SessionMessage::VideoFrame(pkt) => {
+                                vs.rx_bytes_accum += pkt.data.len() as u64;
+                                if let Some(pipe) = &vs.video_pipe {
+                                    let _ = pipe.pkt_tx.send(pkt);
+                                }
+                            }
+                            SessionMessage::Clipboard(payload) => {
+                                if vs.permissions.allow_clipboard {
+                                    if let Some(cb) = &vs.clipboard {
+                                        cb.apply_remote(&payload);
+                                    }
+                                }
+                            }
+                            SessionMessage::File(FileMessage::ListDirResponse {
+                                current_path,
+                                entries,
+                                error,
+                                ..
+                            }) => {
+                                vs.remote_dir = current_path;
+                                vs.remote_entries = entries;
+                                vs.remote_selected = None;
+                                vs.remote_dir_error = error;
+                            }
+                            SessionMessage::Chat(c) => {
+                                vs.chat_messages.push(c);
+                                if !vs.show_chat {
+                                    vs.chat_unread += 1;
+                                }
+                            }
+                            SessionMessage::Audio(pkt) => {
+                                if vs.audio_enabled && vs.permissions.allow_audio {
+                                    if let Some(player) = &vs.audio_player {
+                                        player.enqueue(pkt);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
-                ViewerEvent::Disconnected { reason, .. } => {
-                    self.viewer_session = None;
+                ViewerEvent::Disconnected { session_id, reason } => {
+                    if let Some(sid) = session_id {
+                        if let Some(pos) = self
+                            .viewer_sessions
+                            .iter()
+                            .position(|s| s.session_id == Some(sid))
+                        {
+                            self.viewer_sessions.remove(pos);
+                        }
+                    } else if let Some(pos) = self
+                        .viewer_sessions
+                        .iter()
+                        .position(|s| s.session_id.is_none() && !s.connected)
+                    {
+                        self.viewer_sessions.remove(pos);
+                    }
+                    if self.viewer_sessions.is_empty() {
+                        self.active_viewer_tab = None;
+                    } else if let Some(idx) = self.active_viewer_tab {
+                        if idx >= self.viewer_sessions.len() {
+                            self.active_viewer_tab = Some(self.viewer_sessions.len() - 1);
+                        }
+                    }
                     if let Some(pr) = &mut self.pending_reconnect {
                         pr.next_attempt_at = Instant::now() + Duration::from_secs(3);
                         self.connect_error = Some(format!(
@@ -792,8 +917,8 @@ impl RdeskApp {
             }
         }
 
-        // Drain decoded video frames onto GPU texture & update telemetry window
-        if let Some(vs) = &mut self.viewer_session {
+        // Drain decoded video frames onto GPU texture & update telemetry window for all tabs
+        for (tab_idx, vs) in self.viewer_sessions.iter_mut().enumerate() {
             let mut latest: Option<DecodedRgbaFrame> = None;
             if let Some(pipe) = &vs.video_pipe {
                 while let Ok(frame) = pipe.frame_rx.try_recv() {
@@ -809,7 +934,7 @@ impl RdeskApp {
                     Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
                     None => {
                         vs.screen_texture = Some(ctx.load_texture(
-                            "remote_screen",
+                            format!("remote_screen_{}_{}", vs.target_id.0, tab_idx),
                             image,
                             egui::TextureOptions::LINEAR,
                         ));
@@ -845,6 +970,14 @@ impl RdeskApp {
     }
 
     fn start_connect(&mut self, target_id: PeerId) {
+        if let Some(idx) = self
+            .viewer_sessions
+            .iter()
+            .position(|s| s.target_id == target_id)
+        {
+            self.active_viewer_tab = Some(idx);
+            return;
+        }
         let mode = if self.use_unattended_auth {
             AuthMode::Unattended
         } else {
@@ -1647,11 +1780,39 @@ impl RdeskApp {
                             });
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let exit_btn = egui::Button::new(
+                                    egui::RichText::new("Exit")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(248, 113, 113)),
+                                )
+                                .fill(egui::Color32::from_rgb(40, 22, 26));
+                                if ui
+                                    .add_sized([54.0, 30.0], exit_btn)
+                                    .on_hover_text("Quit DeskControl completely (closing window minimizes to tray)")
+                                    .clicked()
+                                {
+                                    self.allow_quit = true;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
                                 let settings_btn = egui::Button::new("Settings")
                                     .fill(egui::Color32::from_rgb(30, 36, 48));
-                                if ui.add_sized([86.0, 30.0], settings_btn).clicked() {
+                                if ui.add_sized([84.0, 30.0], settings_btn).clicked() {
                                     self.settings_status = None;
                                     self.show_settings = true;
+                                }
+                                if !self.viewer_sessions.is_empty() {
+                                    let back_btn = egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "Sessions ({})",
+                                            self.viewer_sessions.len()
+                                        ))
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(37, 99, 235));
+                                    if ui.add_sized([108.0, 30.0], back_btn).clicked() {
+                                        self.active_viewer_tab = Some(0);
+                                    }
                                 }
                                 if self.pending_reconnect.is_some()
                                     && ui.button("Cancel Reconnect").clicked()
@@ -1659,15 +1820,36 @@ impl RdeskApp {
                                     self.pending_reconnect = None;
                                     self.connect_error = Some("Auto-reconnect cancelled.".into());
                                 }
+                                if self.service_active {
+                                    ui.scope(|ui| {
+                                        status_pill(
+                                            ui,
+                                            "Service Host",
+                                            egui::Color32::from_rgb(52, 211, 153),
+                                            egui::Color32::from_rgb(167, 243, 208),
+                                            egui::Color32::from_rgb(16, 42, 34),
+                                            egui::Color32::from_rgb(30, 90, 68),
+                                        );
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Windows Service is hosting your DeskControl ID in background",
+                                    );
+                                }
                                 match &self.relay_status {
                                     RelayStatus::Online { observed_addr } => {
+                                        let label = if self.service_active {
+                                            "Viewer Ready"
+                                        } else {
+                                            "Ready"
+                                        };
                                         let tip = observed_addr
                                             .map(|a| format!("Connected via relay ({a})"))
                                             .unwrap_or_else(|| "Connected to relay".into());
                                         ui.scope(|ui| {
                                             status_pill(
                                                 ui,
-                                                "Ready",
+                                                label,
                                                 egui::Color32::from_rgb(52, 211, 153),
                                                 egui::Color32::from_rgb(167, 243, 208),
                                                 egui::Color32::from_rgb(16, 42, 34),
@@ -1743,9 +1925,35 @@ impl RdeskApp {
                                                     if ui.button("Dismiss").clicked() {
                                                         self.update_dismissed = true;
                                                     }
+                                                    let inst_btn = egui::Button::new(
+                                                        egui::RichText::new(if self.self_updating {
+                                                            "Updating..."
+                                                        } else {
+                                                            "Install Update"
+                                                        })
+                                                        .strong()
+                                                        .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(22, 163, 74));
+                                                    if ui
+                                                        .add_enabled(!self.self_updating, inst_btn)
+                                                        .clicked()
+                                                    {
+                                                        self.self_updating = true;
+                                                        let url = info.download_url.clone();
+                                                        let tx = self.self_update_tx.clone();
+                                                        let ctx_up = ctx.clone();
+                                                        self.rt.spawn(async move {
+                                                            let res =
+                                                                download_and_schedule_self_update(&url)
+                                                                    .await
+                                                                    .map_err(|e| e.to_string());
+                                                            let _ = tx.send(res);
+                                                            ctx_up.request_repaint();
+                                                        });
+                                                    }
                                                     let dl_btn = egui::Button::new(
                                                         egui::RichText::new("Download")
-                                                            .strong()
                                                             .color(egui::Color32::WHITE),
                                                     )
                                                     .fill(egui::Color32::from_rgb(37, 99, 235));
@@ -1996,6 +2204,13 @@ impl RdeskApp {
                     .cloned()
                     .collect();
 
+                if let Some((msg, at)) = &self.wol_status {
+                    if at.elapsed() < Duration::from_secs(4) {
+                        ui.colored_label(egui::Color32::from_rgb(96, 165, 250), msg);
+                        ui.add_space(4.0);
+                    }
+                }
+
                 if self.config.recent_peers.is_empty() {
                     card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2011,9 +2226,12 @@ impl RdeskApp {
                         let mut connect_to: Option<PeerId> = None;
                         let mut toggle_fav: Option<PeerId> = None;
                         let mut save_alias: Option<(PeerId, String)> = None;
+                        let mut save_mac: Option<(PeerId, String)> = None;
+                        let mut wake_mac: Option<(String, String)> = None;
                         let mut remove_id: Option<PeerId> = None;
 
                         for peer in &filtered_peers {
+                            let is_online = self.online_peers.contains(&peer.peer_id);
                             egui::Frame::NONE
                                 .fill(egui::Color32::from_rgb(22, 27, 34))
                                 .stroke(egui::Stroke::new(
@@ -2048,17 +2266,52 @@ impl RdeskApp {
                                             if ui.button("Cancel").clicked() {
                                                 self.editing_alias_for = None;
                                             }
+                                        } else if self.editing_mac_for == Some(peer.peer_id) {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.mac_draft)
+                                                    .hint_text("AA:BB:CC:DD:EE:FF")
+                                                    .desired_width(160.0),
+                                            );
+                                            if ui.button("Save MAC").clicked() {
+                                                save_mac =
+                                                    Some((peer.peer_id, self.mac_draft.clone()));
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                self.editing_mac_for = None;
+                                            }
                                         } else {
                                             ui.vertical(|ui| {
-                                                ui.strong(&peer.alias);
+                                                ui.horizontal(|ui| {
+                                                    let dot_col = if is_online {
+                                                        egui::Color32::from_rgb(52, 211, 153)
+                                                    } else {
+                                                        egui::Color32::from_rgb(107, 114, 128)
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new("●")
+                                                            .size(10.0)
+                                                            .color(dot_col),
+                                                    )
+                                                    .on_hover_text(if is_online {
+                                                        "Online on relay"
+                                                    } else {
+                                                        "Offline"
+                                                    });
+                                                    ui.strong(&peer.alias);
+                                                });
                                                 let fp = peer
                                                     .fingerprint
                                                     .as_deref()
                                                     .unwrap_or("unverified");
+                                                let mac_info = peer
+                                                    .mac_address
+                                                    .as_deref()
+                                                    .map(|m| format!("  ·  MAC: {m}"))
+                                                    .unwrap_or_default();
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "{}  ·  FP: {}",
-                                                        peer.peer_id, fp
+                                                        "{}  ·  FP: {}{}",
+                                                        peer.peer_id, fp, mac_info
                                                     ))
                                                     .small()
                                                     .monospace()
@@ -2071,6 +2324,26 @@ impl RdeskApp {
                                             |ui| {
                                                 if ui.button("Remove").clicked() {
                                                     remove_id = Some(peer.peer_id);
+                                                }
+                                                if ui.button("MAC").on_hover_text("Set MAC address for Wake-on-LAN").clicked() {
+                                                    self.editing_mac_for = Some(peer.peer_id);
+                                                    self.mac_draft = peer
+                                                        .mac_address
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                }
+                                                if let Some(mac) = &peer.mac_address {
+                                                    if !mac.trim().is_empty()
+                                                        && ui
+                                                            .button("WoL")
+                                                            .on_hover_text("Send Wake-on-LAN magic packet")
+                                                            .clicked()
+                                                    {
+                                                        wake_mac = Some((
+                                                            peer.alias.clone(),
+                                                            mac.clone(),
+                                                        ));
+                                                    }
                                                 }
                                                 if ui.button("Rename").clicked() {
                                                     self.editing_alias_for = Some(peer.peer_id);
@@ -2116,6 +2389,32 @@ impl RdeskApp {
                         self.editing_alias_for = None;
                         let _ = save_config(&self.data_dir, &self.config);
                     }
+                    if let Some((pid, mac)) = save_mac {
+                        if let Some(p) = self
+                            .config
+                            .recent_peers
+                            .iter_mut()
+                            .find(|p| p.peer_id == pid)
+                        {
+                            let trimmed = mac.trim().to_string();
+                            p.mac_address = if trimmed.is_empty() { None } else { Some(trimmed) };
+                        }
+                        self.editing_mac_for = None;
+                        let _ = save_config(&self.data_dir, &self.config);
+                    }
+                    if let Some((alias, mac)) = wake_mac {
+                        match send_wol_packet(&mac) {
+                            Ok(()) => {
+                                self.wol_status = Some((
+                                    format!("Sent Wake-on-LAN packet to {alias} ({mac})"),
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.wol_status = Some((format!("WoL error: {e}"), Instant::now()));
+                            }
+                        }
+                    }
                     if let Some(pid) = remove_id {
                         self.config.recent_peers.retain(|p| p.peer_id != pid);
                         let _ = save_config(&self.data_dir, &self.config);
@@ -2132,9 +2431,137 @@ impl RdeskApp {
     }
 
     fn render_viewer_session(&mut self, ctx: &egui::Context) {
-        let Some(vs) = &mut self.viewer_session else {
+        let mut switch_to_tab: Option<usize> = None;
+        let mut close_tab_idx: Option<usize> = None;
+        let mut go_home = false;
+
+        let active_fullscreen = self
+            .active_viewer_tab
+            .and_then(|i| self.viewer_sessions.get(i))
+            .map(|s| s.fullscreen)
+            .unwrap_or(false);
+
+        if !active_fullscreen {
+            egui::TopBottomPanel::top("viewer_tabs_bar")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(12, 15, 22))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 38, 52)))
+                        .inner_margin(egui::Margin::symmetric(10, 5)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let home_btn = egui::Button::new(
+                            egui::RichText::new("+ Home")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(147, 197, 253)),
+                        )
+                        .fill(egui::Color32::from_rgb(24, 32, 48));
+                        if ui
+                            .add(home_btn)
+                            .on_hover_text("Return to Home / start another session without disconnecting")
+                            .clicked()
+                        {
+                            go_home = true;
+                        }
+                        ui.separator();
+                        for (idx, sess) in self.viewer_sessions.iter().enumerate() {
+                            let is_active = self.active_viewer_tab == Some(idx);
+                            let dot = if sess.connected { "●" } else { "◐" };
+                            let dot_col = if sess.connected {
+                                egui::Color32::from_rgb(52, 211, 153)
+                            } else {
+                                egui::Color32::from_rgb(251, 191, 36)
+                            };
+                            let title = if sess.host_name.is_empty() {
+                                format!("{}", sess.target_id)
+                            } else {
+                                sess.host_name.clone()
+                            };
+                            let bg = if is_active {
+                                egui::Color32::from_rgb(37, 99, 235)
+                            } else {
+                                egui::Color32::from_rgb(24, 29, 39)
+                            };
+                            egui::Frame::NONE
+                                .fill(bg)
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(egui::RichText::new(dot).size(10.0).color(dot_col));
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&title)
+                                                        .small()
+                                                        .strong()
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .clicked()
+                                        {
+                                            switch_to_tab = Some(idx);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(203, 213, 225)),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            close_tab_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+        }
+
+        if let Some(idx) = switch_to_tab {
+            self.active_viewer_tab = Some(idx);
+        }
+        if let Some(cidx) = close_tab_idx {
+            if let Some(sess) = self.viewer_sessions.get(cidx) {
+                if let Some(sid) = sess.session_id {
+                    self.net.disconnect_viewer(sid);
+                }
+            }
+            self.viewer_sessions.remove(cidx);
+            if self.viewer_sessions.is_empty() {
+                self.active_viewer_tab = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                return;
+            } else if let Some(cur) = self.active_viewer_tab {
+                if cur >= self.viewer_sessions.len() {
+                    self.active_viewer_tab = Some(self.viewer_sessions.len() - 1);
+                }
+            }
+        }
+        if go_home {
+            self.active_viewer_tab = None;
+            return;
+        }
+
+        let Some(tab_idx) = self.active_viewer_tab else {
             return;
         };
+        let Some(vs) = self.viewer_sessions.get_mut(tab_idx) else {
+            return;
+        };
+
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            vs.fullscreen = !vs.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(vs.fullscreen));
+        }
 
         // Periodic RTT ping
         if vs.connected && vs.last_ping_sent.elapsed() >= Duration::from_secs(2) {
@@ -2300,6 +2727,88 @@ impl RdeskApp {
                             }
                         }
                         ui.checkbox(&mut vs.toolbar_pinned, "Pin");
+                        if vs.connected {
+                            let scale_lbl = if vs.scale_one_to_one { "1:1" } else { "Fit" };
+                            if ui
+                                .button(scale_lbl)
+                                .on_hover_text("Toggle Fit-to-Window vs 1:1 Original pixel scaling")
+                                .clicked()
+                            {
+                                vs.scale_one_to_one = !vs.scale_one_to_one;
+                            }
+                            let fs_lbl = if vs.fullscreen { "Exit Full" } else { "Full" };
+                            if ui
+                                .button(fs_lbl)
+                                .on_hover_text("Toggle Fullscreen (F11)")
+                                .clicked()
+                            {
+                                vs.fullscreen = !vs.fullscreen;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                    vs.fullscreen,
+                                ));
+                            }
+                            let mut q_changed = false;
+                            let q_label = match vs.quality_preset {
+                                QualityPreset::Auto => "Q: Auto",
+                                QualityPreset::High => "Q: High",
+                                QualityPreset::Balanced => "Q: Balanced",
+                                QualityPreset::LowBandwidth => "Q: Low",
+                            };
+                            egui::ComboBox::from_id_salt(("viewer_quality", vs.target_id.0))
+                                .selected_text(q_label)
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    q_changed |= ui
+                                        .selectable_value(
+                                            &mut vs.quality_preset,
+                                            QualityPreset::Auto,
+                                            "Auto",
+                                        )
+                                        .changed();
+                                    q_changed |= ui
+                                        .selectable_value(
+                                            &mut vs.quality_preset,
+                                            QualityPreset::High,
+                                            "High",
+                                        )
+                                        .changed();
+                                    q_changed |= ui
+                                        .selectable_value(
+                                            &mut vs.quality_preset,
+                                            QualityPreset::Balanced,
+                                            "Balanced",
+                                        )
+                                        .changed();
+                                    q_changed |= ui
+                                        .selectable_value(
+                                            &mut vs.quality_preset,
+                                            QualityPreset::LowBandwidth,
+                                            "Low Bandwidth",
+                                        )
+                                        .changed();
+                                });
+                            if q_changed {
+                                if let Some(sid) = vs.session_id {
+                                    let (kbps, fps) = match vs.quality_preset {
+                                        QualityPreset::Auto => (0, 0),
+                                        QualityPreset::High => (12000, 60),
+                                        QualityPreset::Balanced => (4500, 30),
+                                        QualityPreset::LowBandwidth => (1200, 15),
+                                    };
+                                    self.net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::QualityFeedback {
+                                            rtt_ms: vs.rtt_ms.unwrap_or(0),
+                                            decode_fps: vs.current_fps,
+                                            target_bitrate_kbps: kbps,
+                                            target_fps: fps,
+                                        },
+                                    );
+                                    self.net
+                                        .send_viewer_message(sid, SessionMessage::RequestKeyframe);
+                                }
+                            }
+                        }
                         if vs.connected && vs.permissions.allow_file_transfer {
                             ui.toggle_value(&mut vs.show_file_manager, "Files");
                         }
@@ -2424,20 +2933,45 @@ impl RdeskApp {
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 12, 16)))
             .show(ctx, |ui| {
                 if let (Some(tex), Some([fw, fh])) = (&vs.screen_texture, vs.frame_size) {
-                    let avail = ui.available_size();
-                    let scale = (avail.x / fw as f32).min(avail.y / fh as f32).max(0.01);
-                    let draw_size = egui::vec2(fw as f32 * scale, fh as f32 * scale);
-                    let pad_x = ((avail.x - draw_size.x) * 0.5).max(0.0);
-                    let pad_y = ((avail.y - draw_size.y) * 0.5).max(0.0);
-                    let top_left = ui.min_rect().min + egui::vec2(pad_x, pad_y);
-                    let rect = egui::Rect::from_min_size(top_left, draw_size);
-                    let canvas_resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                    ui.painter().image(
-                        tex.id(),
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
+                    let (rect, canvas_resp) = if vs.scale_one_to_one {
+                        let mut out_rect = egui::Rect::NOTHING;
+                        let mut out_resp = None;
+                        egui::ScrollArea::both()
+                            .id_salt(("viewer_scroll_1to1", vs.target_id.0))
+                            .show(ui, |ui| {
+                                let draw_size = egui::vec2(fw as f32, fh as f32);
+                                let (r, resp) =
+                                    ui.allocate_exact_size(draw_size, egui::Sense::click_and_drag());
+                                ui.painter().image(
+                                    tex.id(),
+                                    r,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                                out_rect = r;
+                                out_resp = Some(resp);
+                            });
+                        (out_rect, out_resp.unwrap())
+                    } else {
+                        let avail = ui.available_size();
+                        let scale = (avail.x / fw as f32).min(avail.y / fh as f32).max(0.01);
+                        let draw_size = egui::vec2(fw as f32 * scale, fh as f32 * scale);
+                        let pad_x = ((avail.x - draw_size.x) * 0.5).max(0.0);
+                        let pad_y = ((avail.y - draw_size.y) * 0.5).max(0.0);
+                        let top_left = ui.min_rect().min + egui::vec2(pad_x, pad_y);
+                        let rect = egui::Rect::from_min_size(top_left, draw_size);
+                        let canvas_resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                        ui.painter().image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        (rect, canvas_resp)
+                    };
 
                     if canvas_resp.clicked() || canvas_resp.drag_started() || canvas_resp.secondary_clicked() {
                         canvas_resp.request_focus();
@@ -3322,17 +3856,59 @@ impl RdeskApp {
             if let Some(sid) = vs.session_id {
                 self.net.disconnect_viewer(sid);
             }
-            self.viewer_session = None;
+            if vs.fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            if let Some(idx) = self.active_viewer_tab {
+                if idx < self.viewer_sessions.len() {
+                    self.viewer_sessions.remove(idx);
+                }
+            }
+            if self.viewer_sessions.is_empty() {
+                self.active_viewer_tab = None;
+            } else {
+                self.active_viewer_tab = Some(0);
+            }
         }
     }
 }
 
 impl eframe::App for RdeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        let mut tray_actions = Vec::new();
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(act) = rx.try_recv() {
+                tray_actions.push(act);
+            }
+        }
+        for act in tray_actions {
+            match act {
+                TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    crate::tray::restore_main_window();
+                }
+                TrayAction::CopyId => {
+                    ctx.copy_text(self.identity.peer_id.compact());
+                    self.copied_feedback = Some(("id".into(), Instant::now()));
+                }
+                TrayAction::Exit => {
+                    self.allow_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         self.drain_events(ctx);
 
         // Handle Reboot & Reconnect supervisor
-        if self.viewer_session.is_none() {
+        if self.viewer_sessions.is_empty() {
             if let Some(pr) = &mut self.pending_reconnect {
                 if pr.started_at.elapsed() > Duration::from_secs(180) {
                     self.connect_error = Some("Timed out waiting for remote PC after reboot.".into());
@@ -3360,13 +3936,38 @@ impl eframe::App for RdeskApp {
         self.render_settings_window(ctx);
         self.render_release_notes_modal(ctx);
 
-        if self.viewer_session.is_some() {
+        if self.active_viewer_tab.is_some() && !self.viewer_sessions.is_empty() {
             self.render_viewer_session(ctx);
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
             self.render_main_screen(ctx);
         }
     }
+}
+
+fn send_wol_packet(mac_str: &str) -> Result<(), String> {
+    let cleaned: String = mac_str
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if cleaned.len() != 12 {
+        return Err("Invalid MAC address (expected 12 hex digits, e.g. AA:BB:CC:DD:EE:FF)".into());
+    }
+    let mut mac = [0u8; 6];
+    for i in 0..6 {
+        mac[i] = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "Invalid hex byte in MAC address".to_string())?;
+    }
+    let mut pkt = Vec::with_capacity(102);
+    pkt.extend_from_slice(&[0xFF; 6]);
+    for _ in 0..16 {
+        pkt.extend_from_slice(&mac);
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sock.set_broadcast(true).map_err(|e| e.to_string())?;
+    sock.send_to(&pkt, "255.255.255.255:9")
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn format_size(bytes: u64) -> String {

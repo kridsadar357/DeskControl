@@ -199,6 +199,12 @@ pub enum RelayMessage {
     Pong {
         ts_ms: u64,
     },
+    CheckPeers {
+        peer_ids: Vec<PeerId>,
+    },
+    PeersStatus {
+        online: Vec<PeerId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

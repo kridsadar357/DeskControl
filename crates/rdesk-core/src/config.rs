@@ -30,6 +30,8 @@ pub struct RecentPeer {
     pub fingerprint: Option<String>,
     pub last_connected: Option<DateTime<Utc>>,
     pub favorite: bool,
+    #[serde(default)]
+    pub mac_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +104,7 @@ impl AppConfig {
                     fingerprint,
                     last_connected: Some(now),
                     favorite: false,
+                    mac_address: None,
                 },
             );
         }

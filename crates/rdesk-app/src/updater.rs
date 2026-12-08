@@ -195,6 +195,124 @@ pub async fn check_for_updates(manifest_url: &str) -> UpdateCheckResult {
     }
 }
 
+async fn http_get_bytes_once(raw_url: &str) -> Result<(u16, Option<String>, Vec<u8>)> {
+    let parsed = url::Url::parse(raw_url)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("missing host in URL"))?
+        .to_string();
+    let is_tls = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        other => bail!("unsupported scheme: {other}"),
+    };
+    let port = parsed.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path = "/".to_string();
+    }
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: DeskControl/{CURRENT_VERSION}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    );
+
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| anyhow!("connection timeout"))??;
+
+    let mut raw_resp = Vec::new();
+    if is_tls {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| anyhow!("invalid TLS server name"))?;
+        let mut tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| anyhow!("TLS handshake timeout"))??;
+        tls.write_all(req.as_bytes()).await?;
+        tokio::time::timeout(Duration::from_secs(60), tls.read_to_end(&mut raw_resp))
+            .await
+            .map_err(|_| anyhow!("download timeout"))??;
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req.as_bytes()).await?;
+        tokio::time::timeout(Duration::from_secs(60), tcp.read_to_end(&mut raw_resp))
+            .await
+            .map_err(|_| anyhow!("download timeout"))??;
+    }
+
+    let split_idx = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
+    let head = String::from_utf8_lossy(&raw_resp[..split_idx]).to_string();
+    let body = raw_resp[split_idx + 4..].to_vec();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let location = head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("location") {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    });
+    Ok((status, location, body))
+}
+
+pub async fn download_and_schedule_self_update(download_url: &str) -> Result<bool> {
+    let mut url = download_url.trim().to_string();
+    for _ in 0..4 {
+        let (status, loc, body) = http_get_bytes_once(&url).await?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(next_url) = loc {
+                url = next_url;
+                continue;
+            }
+        }
+        if status != 200 {
+            bail!("HTTP {status}");
+        }
+        // Only perform in-place binary replacement if payload is a Windows PE executable
+        if !body.starts_with(b"MZ") {
+            return Ok(false);
+        }
+        let current_exe = std::env::current_exe()?;
+        let staged = std::env::temp_dir().join("deskcontrol-update.exe");
+        std::fs::write(&staged, &body)?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let script = format!(
+                "timeout /t 2 /nobreak >nul & move /Y \"{}\" \"{}\" & start \"\" \"{}\"",
+                staged.display(),
+                current_exe.display(),
+                current_exe.display()
+            );
+            std::process::Command::new("cmd")
+                .args(["/C", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+        }
+        return Ok(true);
+    }
+    bail!("too many redirects")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
