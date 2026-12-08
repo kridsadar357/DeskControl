@@ -76,11 +76,12 @@ DeskControl v$Version
 - Fixes: phone-to-Mac uploads, relay health check, mobile wss:// connections
 - New: macOS host/viewer (.dmg) and iOS viewer
 "@
-[ordered]@{
+$Json = [ordered]@{
     version      = $Version
     notes        = $Notes.Trim()
     download_url = "$DownloadBase/rdesk.exe"
-} | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $Pkg "update.json")
+} | ConvertTo-Json
+[System.IO.File]::WriteAllText((Join-Path $Pkg "update.json"), $Json, [System.Text.UTF8Encoding]::new($false))
 
 $Hash = (Get-FileHash $Exe -Algorithm SHA256).Hash
 Write-Host ""
