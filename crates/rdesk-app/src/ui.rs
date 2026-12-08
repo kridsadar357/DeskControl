@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
@@ -46,16 +46,46 @@ pub fn configure_fonts_and_theme(ctx: &egui::Context) {
         false
     };
 
-    let has_segoe = load_font(&mut fonts, "win_segoe", &[r"C:\Windows\Fonts\segoeui.ttf"]);
+    // Windows paths first, then macOS system fonts (SF Pro, Thonburi UI, SF Mono).
+    let has_segoe = load_font(
+        &mut fonts,
+        "win_segoe",
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+        ],
+    );
     let has_thai = load_font(
         &mut fonts,
         "win_thai",
-        &[r"C:\Windows\Fonts\LeelawUI.ttf", r"C:\Windows\Fonts\tahoma.ttf"],
+        &[
+            r"C:\Windows\Fonts\LeelawUI.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+            // Tahoma first: egui has no Thai shaping, and Thonburi's standalone vowel /
+            // tone-mark glyphs carry dotted circles (◌), while Tahoma's stack correctly.
+            "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+            "/System/Library/Fonts/ThonburiUI.ttc",
+        ],
     );
     let has_mono = load_font(
         &mut fonts,
         "win_mono",
-        &[r"C:\Windows\Fonts\CascadiaMono.ttf", r"C:\Windows\Fonts\consola.ttf"],
+        &[
+            r"C:\Windows\Fonts\CascadiaMono.ttf",
+            r"C:\Windows\Fonts\consola.ttf",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+        ],
+    );
+    // Fallback for symbols such as the status dot (●) that UI fonts may lack.
+    let has_symbols = load_font(
+        &mut fonts,
+        "sym_fallback",
+        &[
+            r"C:\Windows\Fonts\seguisym.ttf",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+        ],
     );
 
     if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
@@ -65,6 +95,9 @@ pub fn configure_fonts_and_theme(ctx: &egui::Context) {
         if has_segoe {
             prop.insert(0, "win_segoe".to_owned());
         }
+        if has_symbols {
+            prop.push("sym_fallback".to_owned());
+        }
     }
     if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
         if has_thai {
@@ -72,6 +105,9 @@ pub fn configure_fonts_and_theme(ctx: &egui::Context) {
         }
         if has_mono {
             mono.insert(0, "win_mono".to_owned());
+        }
+        if has_symbols {
+            mono.push("sym_fallback".to_owned());
         }
     }
     ctx.set_fonts(fonts);
@@ -146,7 +182,10 @@ pub fn configure_fonts_and_theme(ctx: &egui::Context) {
     vis.widgets.active.corner_radius = egui::CornerRadius::same(8);
 
     style.visuals = vis;
-    ctx.set_style(style);
+    // Always dark: egui otherwise follows the OS appearance and would mix light
+    // widgets (white text fields, grey buttons) into this dark theme.
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 fn card_frame() -> egui::Frame {
@@ -249,14 +288,15 @@ fn render_chat_panel(
     own_name: &str,
     draft: &mut String,
     scroll_salt: &str,
+    list_h: f32,
 ) -> Option<String> {
     ui.set_min_width(CHAT_PANEL_W);
     ui.set_max_width(CHAT_PANEL_W);
     egui::ScrollArea::vertical()
         .id_salt(scroll_salt)
         .auto_shrink([false, false])
-        .min_scrolled_height(CHAT_LIST_H)
-        .max_height(CHAT_LIST_H)
+        .min_scrolled_height(list_h)
+        .max_height(list_h)
         .max_width(CHAT_PANEL_W)
         .stick_to_bottom(true)
         .show(ui, |ui| {
@@ -270,7 +310,8 @@ fn render_chat_panel(
     ui.horizontal(|ui| {
         let resp = ui.add_sized(
             [CHAT_PANEL_W - 80.0, 30.0],
-            egui::TextEdit::singleline(draft).hint_text("Type a message..."),
+            egui::TextEdit::singleline(draft)
+                    .margin(egui::Margin::symmetric(10, 7)).hint_text("Type a message..."),
         );
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let send_btn = egui::Button::new(
@@ -501,7 +542,13 @@ pub struct RdeskApp {
     host_chat_drafts: HashMap<u64, String>,
     host_chat_unread: HashMap<u64, usize>,
     open_host_chat: Option<u64>,
+    /// Session whose chat panel is shown or still sliding out.
+    host_chat_last_sid: Option<u64>,
     host_next_chat_id: u64,
+    /// Incoming/outgoing file notifications shown top-right on the host.
+    host_transfers: Vec<HostTransferCard>,
+    /// Bottom edge of the transfer card stack (last frame), so the chat panel fits below it.
+    host_cards_bottom: f32,
 
     // Viewer session state (multi-tab)
     viewer_sessions: Vec<ViewerSessionState>,
@@ -620,7 +667,10 @@ impl RdeskApp {
             host_chat_drafts: HashMap::new(),
             host_chat_unread: HashMap::new(),
             open_host_chat: None,
+            host_chat_last_sid: None,
             host_next_chat_id: 1,
+            host_transfers: Vec::new(),
+            host_cards_bottom: 0.0,
             viewer_sessions: Vec::new(),
             active_viewer_tab: None,
             pending_reconnect: None,
@@ -678,6 +728,10 @@ impl RdeskApp {
                                                     crate::service::HostAgentEventMsg::Chat { session_id, chat } => HostEvent::SessionMessage {
                                                         session_id,
                                                         msg: SessionMessage::Chat(chat),
+                                                    },
+                                                    crate::service::HostAgentEventMsg::File { session_id, msg } => HostEvent::SessionMessage {
+                                                        session_id,
+                                                        msg: SessionMessage::File(msg),
                                                     },
                                                 };
                                                 if ev_tx.send(ev).is_err() {
@@ -765,9 +819,14 @@ impl RdeskApp {
                 if self.open_host_chat == Some(session_id) {
                     self.open_host_chat = None;
                 }
+                for t in self.host_transfers.iter_mut().filter(|t| t.session_id == session_id) {
+                    if matches!(t.state, TransferCardState::Receiving | TransferCardState::Verifying(_)) {
+                        t.finish(TransferCardState::Failed("connection closed".into()));
+                    }
+                }
             }
-            HostEvent::SessionMessage { session_id, msg } => {
-                if let SessionMessage::Chat(c) = msg {
+            HostEvent::SessionMessage { session_id, msg } => match msg {
+                SessionMessage::Chat(c) => {
                     let list = self.host_chats.entry(session_id).or_default();
                     let already = list.iter().any(|m| {
                         m.id == c.id
@@ -776,12 +835,14 @@ impl RdeskApp {
                     });
                     if !already {
                         list.push(c);
-                        if self.open_host_chat != Some(session_id) {
-                            *self.host_chat_unread.entry(session_id).or_insert(0) += 1;
-                        }
+                        // A new message slides the chat panel in (bottom-right).
+                        self.open_host_chat = Some(session_id);
+                        self.host_chat_unread.insert(session_id, 0);
                     }
                 }
-            }
+                SessionMessage::File(fm) => self.on_host_file_event(session_id, fm),
+                _ => {}
+            },
         }
     }
 
@@ -1301,30 +1362,217 @@ impl RdeskApp {
             });
     }
 
+    fn peer_label(&self, session_id: u64) -> String {
+        self.active_host_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.client_name.clone())
+            .unwrap_or_else(|| "Remote viewer".into())
+    }
+
+    fn on_host_file_event(&mut self, session_id: u64, fm: rdesk_core::protocol::FileMessage) {
+        use rdesk_core::protocol::FileMessage;
+        let peer = self.peer_label(session_id);
+        fn find(
+            v: &mut [HostTransferCard],
+            session_id: u64,
+            tid: u64,
+        ) -> Option<&mut HostTransferCard> {
+            v.iter_mut()
+                .find(|t| t.session_id == session_id && t.transfer_id == tid && !t.outgoing)
+        }
+        match fm {
+            FileMessage::Offer { transfer_id, target_path, file_name, total_size, start_offset, .. } => {
+                self.host_transfers.retain(|t| !(t.session_id == session_id && t.transfer_id == transfer_id && !t.outgoing));
+                self.host_transfers.push(HostTransferCard {
+                    session_id,
+                    transfer_id,
+                    peer,
+                    file_name: crate::files::sanitize_filename(&file_name),
+                    total: total_size,
+                    received: start_offset,
+                    target: crate::files::resolve_target_path(&target_path),
+                    outgoing: false,
+                    state: TransferCardState::Receiving,
+                    created: Instant::now(),
+                    finished: None,
+                });
+            }
+            FileMessage::ChunkAck { transfer_id, acked_offset } => {
+                if let Some(t) = find(&mut self.host_transfers, session_id, transfer_id) {
+                    t.received = acked_offset.min(t.total);
+                }
+            }
+            FileMessage::Complete { transfer_id, .. } => {
+                if let Some(t) = find(&mut self.host_transfers, session_id, transfer_id) {
+                    t.received = t.total;
+                    t.state = TransferCardState::Verifying(Instant::now());
+                }
+            }
+            FileMessage::Cancel { transfer_id, reason } => {
+                if let Some(t) = find(&mut self.host_transfers, session_id, transfer_id) {
+                    t.finish(TransferCardState::Failed(reason));
+                }
+            }
+            FileMessage::DownloadRequest { transfer_id, remote_path, .. } => {
+                let path = PathBuf::from(&remote_path);
+                let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or(remote_path);
+                let mut card = HostTransferCard {
+                    session_id,
+                    transfer_id,
+                    peer,
+                    file_name: name,
+                    total,
+                    received: total,
+                    target: path,
+                    outgoing: true,
+                    state: TransferCardState::Done,
+                    created: Instant::now(),
+                    finished: None,
+                };
+                card.finished = Some(Instant::now());
+                self.host_transfers.push(card);
+            }
+            _ => {}
+        }
+        // Keep the stack short: drop the oldest finished cards first.
+        while self.host_transfers.len() > 4 {
+            let idx = self
+                .host_transfers
+                .iter()
+                .position(|t| t.finished.is_some())
+                .unwrap_or(0);
+            self.host_transfers.remove(idx);
+        }
+    }
+
+    /// Top-right stack of file transfer cards ("Phone is sending you photo.jpg").
+    fn render_host_transfer_cards(&mut self, ctx: &egui::Context) {
+        // Resolve verification: the host renames *.rdeskpart → target once the SHA-256 matches.
+        for t in self.host_transfers.iter_mut() {
+            if let TransferCardState::Verifying(since) = t.state {
+                let mut part = t.target.as_os_str().to_os_string();
+                part.push(".rdeskpart");
+                if t.target.exists() && !Path::new(&part).exists() {
+                    t.finish(TransferCardState::Done);
+                } else if since.elapsed() > Duration::from_secs(8) {
+                    t.finish(TransferCardState::Failed("file check failed (checksum mismatch)".into()));
+                }
+            }
+        }
+        // Finished cards fade away on their own after a while.
+        self.host_transfers
+            .retain(|t| t.finished.map_or(true, |f| f.elapsed() < Duration::from_secs(45)));
+        self.host_cards_bottom = 0.0;
+        if self.host_transfers.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        let mut y = ctx.available_rect().top() + 70.0;
+        let mut dismiss: Option<usize> = None;
+        let mut hovered_any = false;
+        // Newest card on top; each card is its own Area so it can slide in independently.
+        for (i, t) in self.host_transfers.iter().enumerate().rev() {
+            let slide = slide_offset(ctx, t.created, TRANSFER_CARD_W + 24.0);
+            let area = egui::Area::new(egui::Id::new(("host_transfer_card", t.session_id, t.transfer_id, t.outgoing)))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0 + slide, y))
+                .show(ctx, |ui| {
+                    floating_frame().show(ui, |ui| {
+                        ui.set_width(TRANSFER_CARD_W - 28.0);
+                        if render_transfer_card(ui, t) {
+                            dismiss = Some(i);
+                        }
+                    });
+                });
+            hovered_any |= area.response.contains_pointer();
+            y += area.response.rect.height() + 10.0;
+        }
+        self.host_cards_bottom = y;
+        // Hovering keeps finished cards on screen.
+        if hovered_any {
+            for t in self.host_transfers.iter_mut() {
+                if t.finished.is_some() {
+                    t.finished = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(i) = dismiss {
+            self.host_transfers.remove(i);
+        }
+    }
+
+    /// Bottom-right chat panel that slides in from the right when a message arrives.
     fn render_host_chat_window(&mut self, ctx: &egui::Context) {
-        let Some(sid) = self.open_host_chat else {
+        if let Some(sid) = self.open_host_chat {
+            self.host_chat_last_sid = Some(sid);
+        }
+        let Some(sid) = self.host_chat_last_sid else {
             return;
         };
-        let mut open = true;
+        let open = self.open_host_chat.is_some();
+        let t = ctx.animate_bool_with_time(egui::Id::new("host_chat_slide"), open, 0.22);
+        if t <= 0.0 {
+            if !open {
+                self.host_chat_last_sid = None;
+            }
+            return;
+        }
+        // Ease-out cubic slide from beyond the right edge.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let panel_w = CHAT_PANEL_W + 28.0;
+        let dx = (1.0 - eased) * (panel_w + 24.0);
+
+        // Fit the message list into the space below the file cards (header + input ≈ 120 px).
+        let screen = ctx.screen_rect();
+        let top_limit = self.host_cards_bottom.max(ctx.available_rect().top() + 70.0);
+        let chat_list_h = (screen.bottom() - 16.0 - top_limit - 160.0).clamp(100.0, CHAT_LIST_H);
         let mut send_text: Option<String> = None;
-        let peer_title = self
+        let mut close = false;
+        let peer = self.peer_label(sid);
+        let peer_id = self
             .active_host_sessions
             .iter()
             .find(|s| s.session_id == sid)
-            .map(|s| format!("Chat · {} ({})", s.client_name, s.peer_id))
-            .unwrap_or_else(|| "Host Session Chat".into());
-        egui::Window::new(peer_title)
-            .id(egui::Id::new("host_session_chat_window"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_pos(ctx.screen_rect().right_top() + egui::vec2(-390.0, 70.0))
+            .map(|s| s.peer_id.to_string());
+        egui::Area::new(egui::Id::new("host_chat_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0 + dx, -16.0))
             .show(ctx, |ui| {
-                let msgs = self.host_chats.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
-                let draft = self.host_chat_drafts.entry(sid).or_default();
-                send_text =
-                    render_chat_panel(ui, msgs, &self.config.device_name, draft, "host_chat_scroll");
+                floating_frame().show(ui, |ui| {
+                    ui.set_width(CHAT_PANEL_W);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(52, 211, 153)));
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(format!("Chat · {peer}")).strong());
+                            if let Some(id) = &peer_id {
+                                ui.label(egui::RichText::new(id).small().weak());
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new("×").size(18.0)).frame(false))
+                                .on_hover_text("Hide chat")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let msgs = self.host_chats.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let draft = self.host_chat_drafts.entry(sid).or_default();
+                    send_text = render_chat_panel(ui, msgs, &self.config.device_name, draft, "host_chat_scroll", chat_list_h);
+                });
             });
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
         if let Some(txt) = send_text {
             let chat = ChatMessage {
                 id: self.host_next_chat_id,
@@ -1345,7 +1593,7 @@ impl RdeskApp {
                 self.net.send_host_message(sid, SessionMessage::Chat(chat));
             }
         }
-        if !open {
+        if close {
             self.open_host_chat = None;
         }
     }
@@ -1542,640 +1790,751 @@ impl RdeskApp {
         if !self.show_settings {
             return;
         }
-        let mut open = true;
-        egui::Window::new("DeskControl Settings")
-            .id(egui::Id::new("deskcontrol_settings_window"))
-            .open(&mut open)
-            .resizable(false)
-            .default_width(600.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_settings = false;
+            return;
+        }
+        let screen = ctx.screen_rect();
+
+        // Dimmed backdrop that also swallows clicks to the app underneath.
+        egui::Area::new(egui::Id::new("settings_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.set_width(580.0);
+                let resp = ui.allocate_rect(screen, egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+                if resp.clicked() {
+                    self.show_settings = false;
+                }
+            });
 
-                // Tab bar
-                ui.horizontal(|ui| {
-                    let tabs = [
-                        (SettingsTab::Network, "Network"),
-                        (SettingsTab::Security, "Security"),
-                        (SettingsTab::Streaming, "Streaming"),
-                        (SettingsTab::Service, "Service"),
-                        (SettingsTab::Updates, "Updates"),
-                    ];
-                    for (tab, label) in tabs {
-                        let active = self.settings_tab == tab;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(label)
-                                .strong()
-                                .color(if active {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(160, 174, 192)
-                                }),
-                        )
-                        .fill(if active {
-                            egui::Color32::from_rgb(37, 99, 235)
-                        } else {
-                            egui::Color32::from_rgb(28, 34, 46)
-                        })
-                        .corner_radius(egui::CornerRadius::same(8));
-                        if ui.add_sized([104.0, 32.0], btn).clicked() {
-                            self.settings_tab = tab;
-                        }
-                    }
-                });
+        // Scales with the window: ~92% of it, clamped to a comfortable range.
+        let size = egui::vec2(
+            (screen.width() * 0.92).clamp(SETTINGS_MIN.x.min(screen.width() - 16.0), SETTINGS_MAX.x),
+            (screen.height() * 0.92).clamp(SETTINGS_MIN.y.min(screen.height() - 16.0), SETTINGS_MAX.y),
+        );
+        let rect = egui::Rect::from_center_size(screen.center(), size);
+        // Narrower tab menu on small windows leaves more room for the content.
+        let sidebar_w = if size.x >= 760.0 { SETTINGS_SIDEBAR_W } else { 168.0 };
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
+        let tabs: [(SettingsTab, &str, &str, &str); 5] = [
+            (SettingsTab::Network, "⇄", "Network", "Device name, relay server, direct LAN port and account sync."),
+            (SettingsTab::Security, "◈", "Security", "One-time passwords, unattended access, trusted peers and 2FA."),
+            (SettingsTab::Streaming, "▶", "Streaming", "Video quality, frame rate and bandwidth for hosted sessions."),
+            (SettingsTab::Service, "⚙", "Service", "Run DeskControl as a background service for unattended access."),
+            (SettingsTab::Updates, "↻", "Updates", "Check for and install new DeskControl versions."),
+        ];
 
-                // Tab body
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_min_height(240.0);
-
-                    match self.settings_tab {
-                        SettingsTab::Network => {
-                            ui.label(
-                                egui::RichText::new("IDENTITY & NETWORK")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(8.0);
-
-                            ui.label("Device Display Name");
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::TextEdit::singleline(&mut self.settings_device_name),
-                            );
-                            ui.add_space(10.0);
-
-                            ui.label("Rendezvous Relay WebSocket URL (ws:// or wss://)");
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::TextEdit::singleline(&mut self.settings_relay_url),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    "Used for NAT traversal and peer discovery when peers are not on the same LAN.",
-                                )
-                                .small()
-                                .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(10.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label("Direct LAN TCP Port:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings_direct_port)
-                                        .desired_width(90.0),
-                                );
-                            });
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("ACCOUNT & CENTRAL ADDRESS BOOK SYNC")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(6.0);
-                            if let (Some(tok), Some(uname)) = (
-                                self.config.account_token.clone(),
-                                self.config.account_username.clone(),
-                            ) {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("Signed in as: {uname}"));
-                                    if ui.button("Sync Address Book").clicked() {
-                                        let base = crate::audit::relay_ws_to_http_base(&self.settings_relay_url);
-                                        let peers_snap = self.config.recent_peers.clone();
-                                        let my_id = self.identity.peer_id.compact();
-                                        let my_name = self.config.device_name.clone();
-                                        let my_fp = self.identity.fingerprint();
-                                        let tx = self.account_tx.clone();
-                                        let ctx_c = ctx.clone();
-                                        self.rt.spawn(async move {
-                                            // Upload this device + local recent peers, then fetch merged list
-                                            let _ = crate::audit::http_json_call(
-                                                "POST",
-                                                &format!("{base}/api/devices"),
-                                                Some(&tok),
-                                                Some(&serde_json::json!({
-                                                    "peer_id": my_id,
-                                                    "alias": my_name,
-                                                    "mac_address": "",
-                                                    "fingerprint": my_fp
-                                                }).to_string()),
-                                            ).await;
-                                            for p in peers_snap {
-                                                let _ = crate::audit::http_json_call(
-                                                    "POST",
-                                                    &format!("{base}/api/devices"),
-                                                    Some(&tok),
-                                                    Some(&serde_json::json!({
-                                                        "peer_id": p.peer_id.compact(),
-                                                        "alias": p.alias,
-                                                        "mac_address": p.mac_address.unwrap_or_default(),
-                                                        "fingerprint": p.fingerprint.unwrap_or_default()
-                                                    }).to_string()),
-                                                ).await;
-                                            }
-                                            match crate::audit::http_json_call("GET", &format!("{base}/api/devices"), Some(&tok), None).await {
-                                                Ok((200, val)) => {
-                                                    let devs = val.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                                                    let n = devs.len();
-                                                    let _ = tx.send(Ok((None, None, devs, format!("Synced {n} devices from account."))));
-                                                }
-                                                Ok((_, val)) => {
-                                                    let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("Sync failed").to_string();
-                                                    let _ = tx.send(Err(err));
-                                                }
-                                                Err(e) => { let _ = tx.send(Err(format!("Sync error: {e}"))); }
-                                            }
-                                            ctx_c.request_repaint();
-                                        });
-                                    }
-                                    if ui.button("Logout").clicked() {
-                                        self.config.account_token = None;
-                                        self.config.account_username = None;
-                                        let _ = save_config(&self.data_dir, &self.config);
-                                        self.settings_status = Some("Logged out.".into());
-                                    }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut self.account_user_input).hint_text("Username"));
-                                    ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut self.account_pass_input).password(true).hint_text("Password"));
-                                    for (lbl, ep) in [("Login", "/api/login"), ("Register", "/api/register")] {
-                                        if ui.button(lbl).clicked() {
-                                            let base = crate::audit::relay_ws_to_http_base(&self.settings_relay_url);
-                                            let u = self.account_user_input.trim().to_string();
-                                            let p = self.account_pass_input.clone();
-                                            let tx = self.account_tx.clone();
-                                            let ctx_c = ctx.clone();
-                                            self.rt.spawn(async move {
-                                                let body = serde_json::json!({ "username": u, "password": p }).to_string();
-                                                match crate::audit::http_json_call("POST", &format!("{base}{ep}"), None, Some(&body)).await {
-                                                    Ok((200, val)) => {
-                                                        let tok = val.get("token").and_then(|v| v.as_str()).map(String::from);
-                                                        let uname = val.get("username").and_then(|v| v.as_str()).map(String::from);
-                                                        let devs = val.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                                                        let _ = tx.send(Ok((tok, uname, devs, format!("{lbl} succeeded!"))));
-                                                    }
-                                                    Ok((_, val)) => {
-                                                        let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("Auth failed").to_string();
-                                                        let _ = tx.send(Err(err));
-                                                    }
-                                                    Err(e) => { let _ = tx.send(Err(format!("Auth error: {e}"))); }
-                                                }
-                                                ctx_c.request_repaint();
-                                            });
-                                        }
-                                    }
-                                });
-                            }
-                        }
-
-                        SettingsTab::Security => {
-                            ui.label(
-                                egui::RichText::new("ACCESS & AUTHENTICATION")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(8.0);
-                            ui.checkbox(
-                                &mut self.settings_require_otp,
-                                "Require One-Time Password for attended connections",
-                            );
-                            ui.add_space(6.0);
-                            ui.checkbox(
-                                &mut self.settings_unattended_enabled,
-                                "Enable unattended access with permanent password",
-                            );
-                            ui.add_space(4.0);
-                            ui.checkbox(
-                                &mut self.settings_unattended_trusted_only,
-                                "Only allow Trusted Peers for unattended access",
-                            );
-                            ui.add_space(4.0);
-                            ui.checkbox(
-                                &mut self.settings_require_consent_unattended,
-                                "Require desktop Accept confirmation even for unattended",
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "Trusted Peers: {}",
-                                    self.config.trusted_peers.len()
-                                ));
-                                ui.add_sized(
-                                    [130.0, 26.0],
-                                    egui::TextEdit::singleline(&mut self.settings_trusted_id_input)
-                                        .hint_text("Peer ID to trust"),
-                                );
-                                if ui.button("Add Trust").clicked() {
-                                    if let Ok(pid) = self.settings_trusted_id_input.trim().parse::<PeerId>() {
-                                        if !self.config.trusted_peers.contains(&pid) {
-                                            self.config.trusted_peers.push(pid);
-                                        }
-                                        self.settings_trusted_id_input.clear();
-                                        self.settings_status = Some(format!("Trusted {pid}"));
-                                    } else {
-                                        self.settings_status = Some("Invalid Peer ID.".into());
-                                    }
-                                }
-                                if !self.config.trusted_peers.is_empty() && ui.button("Clear").clicked() {
-                                    self.config.trusted_peers.clear();
-                                    self.settings_status = Some("Cleared trusted peers.".into());
-                                }
-                            });
-                            ui.add_space(12.0);
-                            ui.label(if self.config.unattended_password_hash.is_some() {
-                                "Permanent Unattended Password (currently configured)"
-                            } else {
-                                "Set Permanent Unattended Password (Argon2id)"
-                            });
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::TextEdit::singleline(&mut self.settings_new_password)
-                                    .password(true)
-                                    .hint_text("Leave blank to keep existing password"),
-                            );
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("2FA AUTHENTICATOR (TOTP FOR UNATTENDED)")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(4.0);
-                            if self.config.totp_enabled {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("2FA Enabled (Google/Microsoft Authenticator)")
-                                            .color(egui::Color32::from_rgb(74, 222, 128)),
+        egui::Area::new(egui::Id::new("settings_panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(17, 21, 28))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 60, 82)))
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .shadow(egui::Shadow {
+                        offset: [0, 16],
+                        blur: 40,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(160),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_size(size);
+                        ui.set_max_size(size);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        ui.horizontal_top(|ui| {
+                            // ── Sidebar (tab menu) ───────────────────────────────
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(sidebar_w, size.y),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    let r = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(sidebar_w, size.y));
+                                    ui.painter().rect_filled(
+                                        r,
+                                        egui::CornerRadius { nw: 16, sw: 16, ne: 0, se: 0 },
+                                        egui::Color32::from_rgb(13, 17, 23),
                                     );
-                                    if ui.button("Disable 2FA").clicked() {
-                                        self.config.totp_enabled = false;
-                                        self.config.totp_secret = None;
-                                        let _ = save_config(&self.data_dir, &self.config);
-                                        self.net.update_config(self.config.clone());
-                                        self.settings_status = Some("2FA disabled.".into());
-                                    }
-                                });
-                            } else if let Some(sec) = self.config.totp_secret.clone() {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("Secret: {sec}"));
-                                    if ui.button("Copy").clicked() {
-                                        ui.ctx().copy_text(sec.clone());
-                                        self.settings_status = Some("Copied 2FA secret.".into());
-                                    }
-                                    if ui.button("Open QR").clicked() {
-                                        let uri = rdesk_core::crypto::totp_otpauth_uri(&self.config.device_name, &sec);
-                                        let encoded: String = url::form_urlencoded::byte_serialize(uri.as_bytes()).collect();
-                                        let _ = webbrowser::open(&format!("https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={encoded}"));
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([140.0, 26.0], egui::TextEdit::singleline(&mut self.settings_totp_verify).hint_text("6-digit code"));
-                                    if ui.button("Verify & Enable 2FA").clicked() {
-                                        if rdesk_core::crypto::verify_totp(&sec, &self.settings_totp_verify) {
-                                            self.config.totp_enabled = true;
-                                            self.settings_totp_verify.clear();
-                                            let _ = save_config(&self.data_dir, &self.config);
-                                            self.net.update_config(self.config.clone());
-                                            self.settings_status = Some("2FA enabled!".into());
-                                        } else {
-                                            self.settings_status = Some("Invalid 6-digit TOTP code.".into());
-                                        }
-                                    }
-                                });
-                            } else if ui.button("Setup 2FA (Generate Secret)").clicked() {
-                                self.config.totp_secret = Some(rdesk_core::crypto::generate_totp_secret());
-                                self.settings_status = Some("Scan QR or add secret in Authenticator, then verify.".into());
-                            }
-                            ui.add_space(10.0);
-                            ui.label("Security Alert Webhook URL (Discord / Telegram / Slack)");
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::TextEdit::singleline(&mut self.settings_webhook_url)
-                                    .hint_text("https://discord.com/api/webhooks/... or https://api.telegram.org/bot.../sendMessage?chat_id=..."),
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Test Webhook").clicked() {
-                                    let url = self.settings_webhook_url.trim().to_string();
-                                    if url.is_empty() {
-                                        self.settings_status = Some("Enter a Webhook URL first.".into());
-                                    } else {
-                                        let url_c = url.clone();
-                                        self.rt.spawn(async move {
-                                            let _ = crate::audit::send_webhook_alert(
-                                                &url_c,
-                                                "TestAlert",
-                                                "Test notification from DeskControl",
-                                            )
-                                            .await;
-                                        });
-                                        self.settings_status = Some("Test webhook sent.".into());
-                                    }
-                                }
-                                if ui.button("Open Audit Log").clicked() {
-                                    let path = crate::audit::audit_log_path();
-                                    if !path.exists() {
-                                        crate::audit::append_audit_log("AuditLog", "Opened log file");
-                                    }
-                                    let _ = webbrowser::open(&format!("file:///{}", path.display()));
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Device Fingerprint: {}",
-                                    self.identity.fingerprint()
-                                ))
-                                .small()
-                                .monospace()
-                                .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                        }
-
-                        SettingsTab::Streaming => {
-                            ui.label(
-                                egui::RichText::new("VIDEO & QUALITY PRESET")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Default Quality Preset:");
-                                egui::ComboBox::from_id_salt("quality_preset")
-                                    .selected_text(format!("{:?}", self.config.quality_preset))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.config.quality_preset,
-                                            QualityPreset::Auto,
-                                            "Auto",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.config.quality_preset,
-                                            QualityPreset::High,
-                                            "High",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.config.quality_preset,
-                                            QualityPreset::Balanced,
-                                            "Balanced",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.config.quality_preset,
-                                            QualityPreset::LowBandwidth,
-                                            "LowBandwidth",
-                                        );
-                                    });
-                            });
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Capture Engine: DXGI Desktop Duplication (multi-monitor)\n\
-                                     Codec Pipeline: Hardware/OpenH264 with lossless fallback\n\
-                                     Input & Clipboard: Unicode Thai/EN + bidirectional sync",
-                                )
-                                .small()
-                                .color(egui::Color32::from_rgb(156, 163, 175)),
-                            );
-                        }
-
-                        SettingsTab::Service => {
-                            ui.label(
-                                egui::RichText::new("WINDOWS UNATTENDED SERVICE")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                            ui.add_space(8.0);
-                            #[cfg(windows)]
-                            {
-                                let need_refresh = self
-                                    .service_status_cache
-                                    .map(|(t, _, _)| t.elapsed() >= Duration::from_secs(2))
-                                    .unwrap_or(true);
-                                if need_refresh {
-                                    let (inst, run) = is_service_installed_and_running();
-                                    self.service_status_cache = Some((Instant::now(), inst, run));
-                                }
-                                let (_, installed, running) = self
-                                    .service_status_cache
-                                    .unwrap_or((Instant::now(), false, false));
-                                ui.horizontal(|ui| {
-                                    if installed && running {
-                                        status_pill(
-                                            ui,
-                                            "Installed & Running (Pre-login active)",
-                                            egui::Color32::from_rgb(74, 222, 128),
-                                            egui::Color32::from_rgb(187, 247, 208),
-                                            egui::Color32::from_rgb(20, 50, 35),
-                                            egui::Color32::from_rgb(34, 120, 72),
-                                        );
-                                    } else if installed {
-                                        status_pill(
-                                            ui,
-                                            "Installed (Stopped)",
-                                            egui::Color32::from_rgb(251, 191, 36),
-                                            egui::Color32::from_rgb(254, 240, 138),
-                                            egui::Color32::from_rgb(55, 42, 16),
-                                            egui::Color32::from_rgb(146, 98, 22),
-                                        );
-                                    } else {
-                                        status_pill(
-                                            ui,
-                                            "Not Installed",
-                                            egui::Color32::from_rgb(156, 163, 175),
-                                            egui::Color32::from_rgb(209, 213, 219),
-                                            egui::Color32::from_rgb(31, 41, 55),
-                                            egui::Color32::from_rgb(55, 65, 81),
-                                        );
-                                    }
-                                });
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Installing the background service lets you access this PC from the Windows lock screen, login screen, and UAC prompts.",
-                                    )
-                                    .small()
-                                    .color(egui::Color32::from_rgb(156, 163, 175)),
-                                );
-                                ui.add_space(12.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button("Install / Sync Service (Admin)")
-                                        .on_hover_text("Installs DeskControl Windows service and syncs your ID & password config")
-                                        .clicked()
-                                    {
-                                        let _ = save_config(&self.data_dir, &self.config);
-                                        self.net.set_viewer_only_relay(true);
-                                        match launch_elevated_service_action(true, &self.data_dir) {
-                                            Ok(()) => {
-                                                self.service_status_cache = None;
-                                                self.settings_status = Some(
-                                                    "Service installation triggered (accept UAC prompt).".into(),
+                                    ui.painter().vline(
+                                        r.right(),
+                                        r.y_range(),
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 48, 66)),
+                                    );
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin { left: 12, right: 12, top: 18, bottom: 16 })
+                                        .show(ui, |ui| {
+                                            ui.set_width(sidebar_w - 24.0);
+                                            ui.set_height(size.y - 34.0);
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            ui.label(egui::RichText::new("Settings").size(20.0).strong());
+                                            ui.add_space(14.0);
+                                            for (tab, icon, label, _) in tabs {
+                                                if settings_nav_item(ui, icon, label, self.settings_tab == tab).clicked() {
+                                                    self.settings_tab = tab;
+                                                }
+                                            }
+                                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("DeskControl v{}", env!("CARGO_PKG_VERSION")))
+                                                        .small()
+                                                        .weak(),
                                                 );
-                                            }
-                                            Err(e) => {
-                                                self.settings_status =
-                                                    Some(format!("Service install error: {e}"));
-                                            }
-                                        }
-                                    }
-                                    if installed && ui.button("Uninstall Service (Admin)").clicked() {
-                                        match launch_elevated_service_action(false, &self.data_dir) {
-                                            Ok(()) => {
-                                                self.service_status_cache = None;
-                                                self.settings_status =
-                                                    Some("Service uninstall triggered.".into());
-                                            }
-                                            Err(e) => {
-                                                self.settings_status =
-                                                    Some(format!("Service uninstall error: {e}"));
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                ui.weak("Windows Service management is only available on Windows.");
-                            }
-                        }
+                                            });
+                                        });
+                                },
+                            );
 
-                        SettingsTab::Updates => {
-                            ui.label(
-                                egui::RichText::new("SOFTWARE UPDATES")
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            // ── Content (scrolls) ────────────────────────────────
+                            let content_w = size.x - sidebar_w;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(content_w, size.y),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin { left: 24, right: 20, top: 18, bottom: 14 })
+                                        .show(ui, |ui| {
+                                            let inner_w = content_w - 44.0;
+                                            ui.set_width(inner_w);
+                                            ui.set_height(size.y - 32.0);
+                                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                                            let (_, _, title, desc) = tabs
+                                                .iter()
+                                                .find(|t| t.0 == self.settings_tab)
+                                                .copied()
+                                                .unwrap_or(tabs[0]);
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(title).size(22.0).strong());
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if ui
+                                                        .add(egui::Button::new(egui::RichText::new("×").size(20.0)).frame(false))
+                                                        .on_hover_text("Close (Esc)")
+                                                        .clicked()
+                                                    {
+                                                        self.show_settings = false;
+                                                    }
+                                                });
+                                            });
+                                            ui.add(egui::Label::new(egui::RichText::new(desc).weak()).wrap());
+                                            ui.add_space(6.0);
+
+                                            // Everything between header and footer scrolls.
+                                            let footer_h = 62.0;
+                                            let body_h = (ui.available_height() - footer_h).max(60.0);
+                                            // `both`: wide rows scroll inside the tab instead of
+                                            // stretching the panel past the window edge.
+                                            egui::ScrollArea::both()
+                                                .id_salt("settings_tab_scroll")
+                                                .auto_shrink([false, false])
+                                                .max_height(body_h)
+                                                .min_scrolled_height(body_h)
+                                                .max_width(inner_w)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(inner_w - 14.0);
+                                                    self.render_settings_tab_body(ui, ctx);
+                                                    ui.add_space(8.0);
+                                                });
+
+                                            ui.add_space(4.0);
+                                            ui.separator();
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                if let Some(msg) = &self.settings_status {
+                                                    let color = if msg.to_lowercase().contains("error") {
+                                                        egui::Color32::from_rgb(248, 113, 113)
+                                                    } else {
+                                                        egui::Color32::from_rgb(74, 222, 128)
+                                                    };
+                                                    ui.colored_label(color, msg);
+                                                }
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    let save_btn = egui::Button::new(
+                                                        egui::RichText::new("Save Settings").strong().color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(37, 99, 235));
+                                                    if ui.add_sized([128.0, 34.0], save_btn).clicked() {
+                                                        self.save_settings();
+                                                    }
+                                                    if ui.add_sized([84.0, 34.0], egui::Button::new("Close")).clicked() {
+                                                        self.show_settings = false;
+                                                    }
+                                                });
+                                            });
+                                        });
+                                },
                             );
-                            ui.add_space(8.0);
-                            ui.label(format!("Installed Version: v{}", env!("CARGO_PKG_VERSION")));
-                            ui.add_space(6.0);
-                            ui.checkbox(
-                                &mut self.settings_check_updates,
-                                "Automatically check for new DeskControl versions on startup",
-                            );
-                            ui.add_space(10.0);
-                            ui.label("Update Manifest / GitHub Releases API URL");
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::TextEdit::singleline(&mut self.settings_update_url),
-                            );
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                let check_btn = ui.add_enabled(
-                                    !self.update_checking,
-                                    egui::Button::new(if self.update_checking {
-                                        "Checking..."
-                                    } else {
-                                        "Check for Updates Now"
-                                    }),
-                                );
-                                if check_btn.clicked() {
-                                    self.update_checking = true;
-                                    self.update_check_status = Some("Checking...".into());
-                                    let url = self.settings_update_url.trim().to_string();
-                                    let tx = self.update_tx.clone();
-                                    let ctx_up = ctx.clone();
-                                    self.rt.spawn(async move {
-                                        let res = check_for_updates(&url).await;
-                                        let _ = tx.send((true, res));
-                                        ctx_up.request_repaint();
-                                    });
+                        });
+                    });
+            });
+    }
+
+    fn save_settings(&mut self) {
+            self.config.relay_url = self.settings_relay_url.trim().to_string();
+            if let Ok(port) = self.settings_direct_port.trim().parse::<u16>() {
+                self.config.direct_tcp_port = port;
+            }
+            if !self.settings_device_name.trim().is_empty() {
+                self.config.device_name =
+                    self.settings_device_name.trim().to_string();
+            }
+            self.config.require_otp_for_attended = self.settings_require_otp;
+            self.config.unattended_enabled = self.settings_unattended_enabled;
+            self.config.unattended_trusted_only = self.settings_unattended_trusted_only;
+            self.config.require_consent_for_unattended =
+                self.settings_require_consent_unattended;
+            self.config.check_updates = self.settings_check_updates;
+            self.config.update_manifest_url =
+                self.settings_update_url.trim().to_string();
+            let wh = self.settings_webhook_url.trim().to_string();
+            self.config.webhook_url = if wh.is_empty() { None } else { Some(wh) };
+
+            let mut err = None;
+            if !self.settings_new_password.is_empty() {
+                if self.settings_new_password.chars().count() < 8 {
+                    err = Some(
+                        "Unattended password must be at least 8 characters."
+                            .to_string(),
+                    );
+                } else {
+                    match hash_password(&self.settings_new_password) {
+                        Ok(h) => {
+                            self.config.unattended_password_hash = Some(h);
+                            self.settings_new_password.clear();
+                        }
+                        Err(e) => {
+                            err = Some(format!("Password hash error: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Some(e) = err {
+                self.settings_status = Some(e);
+            } else if let Err(e) = save_config(&self.data_dir, &self.config) {
+                self.settings_status = Some(format!("Save error: {e}"));
+            } else {
+                self.net.update_config(self.config.clone());
+                self.settings_status = Some("Saved.".into());
+            }
+    }
+
+    fn render_settings_tab_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.settings_tab {
+            SettingsTab::Network => {
+                ui.label(
+                    egui::RichText::new("IDENTITY & NETWORK")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(8.0);
+
+                ui.label("Device Display Name");
+                ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.settings_device_name)
+        .margin(egui::Margin::symmetric(10, 7)),
+                );
+                ui.add_space(10.0);
+
+                ui.label("Rendezvous Relay WebSocket URL (ws:// or wss://)");
+                ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.settings_relay_url)
+        .margin(egui::Margin::symmetric(10, 7)),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Used for NAT traversal and peer discovery when peers are not on the same LAN.",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("Direct LAN TCP Port:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_direct_port)
+        .margin(egui::Margin::symmetric(10, 7))
+                            .desired_width(90.0),
+                    );
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("ACCOUNT & CENTRAL ADDRESS BOOK SYNC")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(6.0);
+                if let (Some(tok), Some(uname)) = (
+                    self.config.account_token.clone(),
+                    self.config.account_username.clone(),
+                ) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Signed in as: {uname}"));
+                        if ui.button("Sync Address Book").clicked() {
+                            let base = crate::audit::relay_ws_to_http_base(&self.settings_relay_url);
+                            let peers_snap = self.config.recent_peers.clone();
+                            let my_id = self.identity.peer_id.compact();
+                            let my_name = self.config.device_name.clone();
+                            let my_fp = self.identity.fingerprint();
+                            let tx = self.account_tx.clone();
+                            let ctx_c = ctx.clone();
+                            self.rt.spawn(async move {
+                                // Upload this device + local recent peers, then fetch merged list
+                                let _ = crate::audit::http_json_call(
+                                    "POST",
+                                    &format!("{base}/api/devices"),
+                                    Some(&tok),
+                                    Some(&serde_json::json!({
+                                        "peer_id": my_id,
+                                        "alias": my_name,
+                                        "mac_address": "",
+                                        "fingerprint": my_fp
+                                    }).to_string()),
+                                ).await;
+                                for p in peers_snap {
+                                    let _ = crate::audit::http_json_call(
+                                        "POST",
+                                        &format!("{base}/api/devices"),
+                                        Some(&tok),
+                                        Some(&serde_json::json!({
+                                            "peer_id": p.peer_id.compact(),
+                                            "alias": p.alias,
+                                            "mac_address": p.mac_address.unwrap_or_default(),
+                                            "fingerprint": p.fingerprint.unwrap_or_default()
+                                        }).to_string()),
+                                    ).await;
                                 }
-                                if let Some(st) = &self.update_check_status {
-                                    ui.label(st);
+                                match crate::audit::http_json_call("GET", &format!("{base}/api/devices"), Some(&tok), None).await {
+                                    Ok((200, val)) => {
+                                        let devs = val.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                        let n = devs.len();
+                                        let _ = tx.send(Ok((None, None, devs, format!("Synced {n} devices from account."))));
+                                    }
+                                    Ok((_, val)) => {
+                                        let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("Sync failed").to_string();
+                                        let _ = tx.send(Err(err));
+                                    }
+                                    Err(e) => { let _ = tx.send(Err(format!("Sync error: {e}"))); }
                                 }
+                                ctx_c.request_repaint();
                             });
                         }
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if let Some(msg) = &self.settings_status {
-                        let color = if msg.to_lowercase().contains("error") {
-                            egui::Color32::from_rgb(248, 113, 113)
-                        } else {
-                            egui::Color32::from_rgb(74, 222, 128)
-                        };
-                        ui.colored_label(color, msg);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_sized([84.0, 32.0], egui::Button::new("Close")).clicked() {
-                            self.show_settings = false;
+                        if ui.button("Logout").clicked() {
+                            self.config.account_token = None;
+                            self.config.account_username = None;
+                            let _ = save_config(&self.data_dir, &self.config);
+                            self.settings_status = Some("Logged out.".into());
                         }
-                        let save_btn = egui::Button::new(
-                            egui::RichText::new("Save Settings")
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(37, 99, 235));
-                        if ui.add_sized([124.0, 32.0], save_btn).clicked() {
-                            self.config.relay_url = self.settings_relay_url.trim().to_string();
-                            if let Ok(port) = self.settings_direct_port.trim().parse::<u16>() {
-                                self.config.direct_tcp_port = port;
-                            }
-                            if !self.settings_device_name.trim().is_empty() {
-                                self.config.device_name =
-                                    self.settings_device_name.trim().to_string();
-                            }
-                            self.config.require_otp_for_attended = self.settings_require_otp;
-                            self.config.unattended_enabled = self.settings_unattended_enabled;
-                            self.config.unattended_trusted_only = self.settings_unattended_trusted_only;
-                            self.config.require_consent_for_unattended =
-                                self.settings_require_consent_unattended;
-                            self.config.check_updates = self.settings_check_updates;
-                            self.config.update_manifest_url =
-                                self.settings_update_url.trim().to_string();
-                            let wh = self.settings_webhook_url.trim().to_string();
-                            self.config.webhook_url = if wh.is_empty() { None } else { Some(wh) };
-
-                            let mut err = None;
-                            if !self.settings_new_password.is_empty() {
-                                if self.settings_new_password.chars().count() < 8 {
-                                    err = Some(
-                                        "Unattended password must be at least 8 characters."
-                                            .to_string(),
-                                    );
-                                } else {
-                                    match hash_password(&self.settings_new_password) {
-                                        Ok(h) => {
-                                            self.config.unattended_password_hash = Some(h);
-                                            self.settings_new_password.clear();
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut self.account_user_input)
+        .margin(egui::Margin::symmetric(10, 7)).hint_text("Username"));
+                        ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut self.account_pass_input)
+        .margin(egui::Margin::symmetric(10, 7)).password(true).hint_text("Password"));
+                        for (lbl, ep) in [("Login", "/api/login"), ("Register", "/api/register")] {
+                            if ui.button(lbl).clicked() {
+                                let base = crate::audit::relay_ws_to_http_base(&self.settings_relay_url);
+                                let u = self.account_user_input.trim().to_string();
+                                let p = self.account_pass_input.clone();
+                                let tx = self.account_tx.clone();
+                                let ctx_c = ctx.clone();
+                                self.rt.spawn(async move {
+                                    let body = serde_json::json!({ "username": u, "password": p }).to_string();
+                                    match crate::audit::http_json_call("POST", &format!("{base}{ep}"), None, Some(&body)).await {
+                                        Ok((200, val)) => {
+                                            let tok = val.get("token").and_then(|v| v.as_str()).map(String::from);
+                                            let uname = val.get("username").and_then(|v| v.as_str()).map(String::from);
+                                            let devs = val.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                            let _ = tx.send(Ok((tok, uname, devs, format!("{lbl} succeeded!"))));
                                         }
-                                        Err(e) => {
-                                            err = Some(format!("Password hash error: {e}"));
+                                        Ok((_, val)) => {
+                                            let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("Auth failed").to_string();
+                                            let _ = tx.send(Err(err));
                                         }
+                                        Err(e) => { let _ = tx.send(Err(format!("Auth error: {e}"))); }
                                     }
-                                }
-                            }
-                            if let Some(e) = err {
-                                self.settings_status = Some(e);
-                            } else if let Err(e) = save_config(&self.data_dir, &self.config) {
-                                self.settings_status = Some(format!("Save error: {e}"));
-                            } else {
-                                self.net.update_config(self.config.clone());
-                                self.settings_status = Some("Saved.".into());
+                                    ctx_c.request_repaint();
+                                });
                             }
                         }
                     });
+                }
+            }
+
+            SettingsTab::Security => {
+                ui.label(
+                    egui::RichText::new("ACCESS & AUTHENTICATION")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.settings_require_otp,
+                    "Require One-Time Password for attended connections",
+                );
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.settings_unattended_enabled,
+                    "Enable unattended access with permanent password",
+                );
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.settings_unattended_trusted_only,
+                    "Only allow Trusted Peers for unattended access",
+                );
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.settings_require_consent_unattended,
+                    "Require desktop Accept confirmation even for unattended",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Trusted Peers: {}",
+                        self.config.trusted_peers.len()
+                    ));
+                    ui.add_sized(
+                        [130.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.settings_trusted_id_input)
+        .margin(egui::Margin::symmetric(10, 7))
+                            .hint_text("Peer ID to trust"),
+                    );
+                    if ui.button("Add Trust").clicked() {
+                        if let Ok(pid) = self.settings_trusted_id_input.trim().parse::<PeerId>() {
+                            if !self.config.trusted_peers.contains(&pid) {
+                                self.config.trusted_peers.push(pid);
+                            }
+                            self.settings_trusted_id_input.clear();
+                            self.settings_status = Some(format!("Trusted {pid}"));
+                        } else {
+                            self.settings_status = Some("Invalid Peer ID.".into());
+                        }
+                    }
+                    if !self.config.trusted_peers.is_empty() && ui.button("Clear").clicked() {
+                        self.config.trusted_peers.clear();
+                        self.settings_status = Some("Cleared trusted peers.".into());
+                    }
                 });
-            });
-        if !open {
-            self.show_settings = false;
+                ui.add_space(12.0);
+                ui.label(if self.config.unattended_password_hash.is_some() {
+                    "Permanent Unattended Password (currently configured)"
+                } else {
+                    "Set Permanent Unattended Password (Argon2id)"
+                });
+                ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.settings_new_password)
+        .margin(egui::Margin::symmetric(10, 7))
+                        .password(true)
+                        .hint_text("Leave blank to keep existing password"),
+                );
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("2FA AUTHENTICATOR (TOTP FOR UNATTENDED)")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(4.0);
+                if self.config.totp_enabled {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("2FA Enabled (Google/Microsoft Authenticator)")
+                                .color(egui::Color32::from_rgb(74, 222, 128)),
+                        );
+                        if ui.button("Disable 2FA").clicked() {
+                            self.config.totp_enabled = false;
+                            self.config.totp_secret = None;
+                            let _ = save_config(&self.data_dir, &self.config);
+                            self.net.update_config(self.config.clone());
+                            self.settings_status = Some("2FA disabled.".into());
+                        }
+                    });
+                } else if let Some(sec) = self.config.totp_secret.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Secret: {sec}"));
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(sec.clone());
+                            self.settings_status = Some("Copied 2FA secret.".into());
+                        }
+                        if ui.button("Open QR").clicked() {
+                            let uri = rdesk_core::crypto::totp_otpauth_uri(&self.config.device_name, &sec);
+                            let encoded: String = url::form_urlencoded::byte_serialize(uri.as_bytes()).collect();
+                            let _ = webbrowser::open(&format!("https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={encoded}"));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([140.0, 26.0], egui::TextEdit::singleline(&mut self.settings_totp_verify)
+        .margin(egui::Margin::symmetric(10, 7)).hint_text("6-digit code"));
+                        if ui.button("Verify & Enable 2FA").clicked() {
+                            if rdesk_core::crypto::verify_totp(&sec, &self.settings_totp_verify) {
+                                self.config.totp_enabled = true;
+                                self.settings_totp_verify.clear();
+                                let _ = save_config(&self.data_dir, &self.config);
+                                self.net.update_config(self.config.clone());
+                                self.settings_status = Some("2FA enabled!".into());
+                            } else {
+                                self.settings_status = Some("Invalid 6-digit TOTP code.".into());
+                            }
+                        }
+                    });
+                } else if ui.button("Setup 2FA (Generate Secret)").clicked() {
+                    self.config.totp_secret = Some(rdesk_core::crypto::generate_totp_secret());
+                    self.settings_status = Some("Scan QR or add secret in Authenticator, then verify.".into());
+                }
+                ui.add_space(10.0);
+                ui.label("Security Alert Webhook URL (Discord / Telegram / Slack)");
+                ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.settings_webhook_url)
+        .margin(egui::Margin::symmetric(10, 7))
+                        .hint_text("https://discord.com/api/webhooks/... or https://api.telegram.org/bot.../sendMessage?chat_id=..."),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Test Webhook").clicked() {
+                        let url = self.settings_webhook_url.trim().to_string();
+                        if url.is_empty() {
+                            self.settings_status = Some("Enter a Webhook URL first.".into());
+                        } else {
+                            let url_c = url.clone();
+                            self.rt.spawn(async move {
+                                let _ = crate::audit::send_webhook_alert(
+                                    &url_c,
+                                    "TestAlert",
+                                    "Test notification from DeskControl",
+                                )
+                                .await;
+                            });
+                            self.settings_status = Some("Test webhook sent.".into());
+                        }
+                    }
+                    if ui.button("Open Audit Log").clicked() {
+                        let path = crate::audit::audit_log_path();
+                        if !path.exists() {
+                            crate::audit::append_audit_log("AuditLog", "Opened log file");
+                        }
+                        let _ = webbrowser::open(&format!("file:///{}", path.display()));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Device Fingerprint: {}",
+                        self.identity.fingerprint()
+                    ))
+                    .small()
+                    .monospace()
+                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+            }
+
+            SettingsTab::Streaming => {
+                ui.label(
+                    egui::RichText::new("VIDEO & QUALITY PRESET")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Default Quality Preset:");
+                    egui::ComboBox::from_id_salt("quality_preset")
+                        .selected_text(format!("{:?}", self.config.quality_preset))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::Auto,
+                                "Auto",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::High,
+                                "High",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::Balanced,
+                                "Balanced",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.quality_preset,
+                                QualityPreset::LowBandwidth,
+                                "LowBandwidth",
+                            );
+                        });
+                });
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Capture Engine: DXGI Desktop Duplication (multi-monitor)\n\
+                         Codec Pipeline: Hardware/OpenH264 with lossless fallback\n\
+                         Input & Clipboard: Unicode Thai/EN + bidirectional sync",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(156, 163, 175)),
+                );
+            }
+
+            SettingsTab::Service => {
+                ui.label(
+                    egui::RichText::new("WINDOWS UNATTENDED SERVICE")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(8.0);
+                #[cfg(windows)]
+                {
+                    let need_refresh = self
+                        .service_status_cache
+                        .map(|(t, _, _)| t.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if need_refresh {
+                        let (inst, run) = is_service_installed_and_running();
+                        self.service_status_cache = Some((Instant::now(), inst, run));
+                    }
+                    let (_, installed, running) = self
+                        .service_status_cache
+                        .unwrap_or((Instant::now(), false, false));
+                    ui.horizontal(|ui| {
+                        if installed && running {
+                            status_pill(
+                                ui,
+                                "Installed & Running (Pre-login active)",
+                                egui::Color32::from_rgb(74, 222, 128),
+                                egui::Color32::from_rgb(187, 247, 208),
+                                egui::Color32::from_rgb(20, 50, 35),
+                                egui::Color32::from_rgb(34, 120, 72),
+                            );
+                        } else if installed {
+                            status_pill(
+                                ui,
+                                "Installed (Stopped)",
+                                egui::Color32::from_rgb(251, 191, 36),
+                                egui::Color32::from_rgb(254, 240, 138),
+                                egui::Color32::from_rgb(55, 42, 16),
+                                egui::Color32::from_rgb(146, 98, 22),
+                            );
+                        } else {
+                            status_pill(
+                                ui,
+                                "Not Installed",
+                                egui::Color32::from_rgb(156, 163, 175),
+                                egui::Color32::from_rgb(209, 213, 219),
+                                egui::Color32::from_rgb(31, 41, 55),
+                                egui::Color32::from_rgb(55, 65, 81),
+                            );
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Installing the background service lets you access this PC from the Windows lock screen, login screen, and UAC prompts.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(156, 163, 175)),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Install / Sync Service (Admin)")
+                            .on_hover_text("Installs DeskControl Windows service and syncs your ID & password config")
+                            .clicked()
+                        {
+                            let _ = save_config(&self.data_dir, &self.config);
+                            self.net.set_viewer_only_relay(true);
+                            match launch_elevated_service_action(true, &self.data_dir) {
+                                Ok(()) => {
+                                    self.service_status_cache = None;
+                                    self.settings_status = Some(
+                                        "Service installation triggered (accept UAC prompt).".into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.settings_status =
+                                        Some(format!("Service install error: {e}"));
+                                }
+                            }
+                        }
+                        if installed && ui.button("Uninstall Service (Admin)").clicked() {
+                            match launch_elevated_service_action(false, &self.data_dir) {
+                                Ok(()) => {
+                                    self.service_status_cache = None;
+                                    self.settings_status =
+                                        Some("Service uninstall triggered.".into());
+                                }
+                                Err(e) => {
+                                    self.settings_status =
+                                        Some(format!("Service uninstall error: {e}"));
+                                }
+                            }
+                        }
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    ui.weak("Windows Service management is only available on Windows.");
+                }
+            }
+
+            SettingsTab::Updates => {
+                ui.label(
+                    egui::RichText::new("SOFTWARE UPDATES")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(8.0);
+                ui.label(format!("Installed Version: v{}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.settings_check_updates,
+                    "Automatically check for new DeskControl versions on startup",
+                );
+                ui.add_space(10.0);
+                ui.label("Update Manifest / GitHub Releases API URL");
+                ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.settings_update_url)
+        .margin(egui::Margin::symmetric(10, 7)),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let check_btn = ui.add_enabled(
+                        !self.update_checking,
+                        egui::Button::new(if self.update_checking {
+                            "Checking..."
+                        } else {
+                            "Check for Updates Now"
+                        }),
+                    );
+                    if check_btn.clicked() {
+                        self.update_checking = true;
+                        self.update_check_status = Some("Checking...".into());
+                        let url = self.settings_update_url.trim().to_string();
+                        let tx = self.update_tx.clone();
+                        let ctx_up = ctx.clone();
+                        self.rt.spawn(async move {
+                            let res = check_for_updates(&url).await;
+                            let _ = tx.send((true, res));
+                            ctx_up.request_repaint();
+                        });
+                    }
+                    if let Some(st) = &self.update_check_status {
+                        ui.label(st);
+                    }
+                });
+            }
         }
     }
 
@@ -2239,7 +2598,7 @@ impl RdeskApp {
                     .inner_margin(egui::Margin::symmetric(24, 20)),
             )
             .show(ctx, |ui| {
-                let container_w = ui.available_width().min(920.0);
+                let container_w = ui.available_width().min(1120.0);
                 let side_pad = ((ui.available_width() - container_w) * 0.5).max(0.0);
                 ui.horizontal(|outer| {
                     if side_pad > 0.0 {
@@ -2591,6 +2950,7 @@ impl RdeskApp {
                         let resp = ui.add_sized(
                             [ui.available_width(), 34.0],
                             egui::TextEdit::singleline(&mut self.remote_id_input)
+                    .margin(egui::Margin::symmetric(10, 7))
                                 .hint_text("123 456 789")
                                 .font(egui::FontId::new(18.0, egui::FontFamily::Monospace)),
                         );
@@ -2599,6 +2959,7 @@ impl RdeskApp {
                             ui.add_sized(
                                 [(ui.available_width() - 115.0).max(120.0), 30.0],
                                 egui::TextEdit::singleline(&mut self.remote_password_input)
+                    .margin(egui::Margin::symmetric(10, 7))
                                     .password(true)
                                     .hint_text("Password (OTP or unattended)"),
                             );
@@ -2680,6 +3041,7 @@ impl RdeskApp {
 
                         ui.add(
                             egui::TextEdit::singleline(&mut self.recent_search)
+                    .margin(egui::Margin::symmetric(10, 7))
                                 .hint_text("Search alias or ID...")
                                 .desired_width(170.0),
                         );
@@ -2759,6 +3121,7 @@ impl RdeskApp {
                                         if self.editing_alias_for == Some(peer.peer_id) {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut self.alias_draft)
+                    .margin(egui::Margin::symmetric(10, 7))
                                                     .desired_width(180.0),
                                             );
                                             if ui.button("Save").clicked() {
@@ -2771,6 +3134,7 @@ impl RdeskApp {
                                         } else if self.editing_mac_for == Some(peer.peer_id) {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut self.mac_draft)
+                    .margin(egui::Margin::symmetric(10, 7))
                                                     .hint_text("AA:BB:CC:DD:EE:FF")
                                                     .desired_width(160.0),
                                             );
@@ -4311,6 +4675,7 @@ impl RdeskApp {
                         &self.config.device_name,
                         &mut vs.chat_draft,
                         "viewer_chat_scroll",
+                        CHAT_LIST_H,
                     );
                 });
             if let Some(txt) = send_txt {
@@ -4356,7 +4721,9 @@ impl RdeskApp {
 
 impl eframe::App for RdeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+        // Close-to-tray only where a tray icon exists (Windows); elsewhere the
+        // window would vanish with no way to bring it back.
+        if cfg!(windows) && ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -4411,7 +4778,10 @@ impl eframe::App for RdeskApp {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        render_macos_titlebar(ctx);
         self.render_active_host_banner(ctx);
+        self.render_host_transfer_cards(ctx);
         self.render_host_chat_window(ctx);
         self.render_consent_modals(ctx);
         self.render_settings_window(ctx);
@@ -4423,6 +4793,239 @@ impl eframe::App for RdeskApp {
         } else {
             self.render_main_screen(ctx);
         }
+    }
+}
+
+/// Unified macOS title bar: the native bar is transparent with content drawn underneath,
+/// so this strip keeps the traffic-light buttons clear and stays draggable.
+#[cfg(target_os = "macos")]
+fn render_macos_titlebar(ctx: &egui::Context) {
+    let fill = ctx.style().visuals.panel_fill;
+    egui::TopBottomPanel::top("macos_titlebar")
+        .exact_height(28.0)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(fill))
+        .show(ctx, |ui| {
+            let rect = ui.max_rect();
+            let resp = ui.interact(rect, ui.id().with("drag"), egui::Sense::click_and_drag());
+            if resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if resp.double_clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+        });
+}
+
+const TRANSFER_CARD_W: f32 = 340.0;
+const SETTINGS_MIN: egui::Vec2 = egui::vec2(600.0, 440.0);
+const SETTINGS_MAX: egui::Vec2 = egui::vec2(980.0, 720.0);
+const SETTINGS_SIDEBAR_W: f32 = 200.0;
+
+/// Sidebar entry for the Settings tab menu.
+fn settings_nav_item(ui: &mut egui::Ui, icon: &str, label: &str, active: bool) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 38.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if active {
+        egui::Color32::from_rgb(30, 58, 138)
+    } else if resp.hovered() {
+        egui::Color32::from_rgb(26, 32, 44)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(10), fill);
+    if active {
+        let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 9.0), egui::vec2(3.0, 20.0));
+        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), egui::Color32::from_rgb(96, 165, 250));
+    }
+    let fg = if active {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(160, 174, 192)
+    };
+    ui.painter().text(
+        rect.left_center() + egui::vec2(18.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(16.0),
+        if active { egui::Color32::from_rgb(147, 197, 253) } else { fg },
+    );
+    ui.painter().text(
+        rect.left_center() + egui::vec2(36.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.5),
+        fg,
+    );
+    resp
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TransferCardState {
+    Receiving,
+    /// All bytes received; waiting for the SHA-256 check / rename.
+    Verifying(Instant),
+    Done,
+    Failed(String),
+}
+
+struct HostTransferCard {
+    session_id: u64,
+    transfer_id: u64,
+    peer: String,
+    file_name: String,
+    total: u64,
+    received: u64,
+    /// Final path on this machine (incoming) or the source path (outgoing download).
+    target: PathBuf,
+    /// true = the remote viewer is downloading a file from this computer.
+    outgoing: bool,
+    state: TransferCardState,
+    created: Instant,
+    finished: Option<Instant>,
+}
+
+impl HostTransferCard {
+    fn finish(&mut self, state: TransferCardState) {
+        self.state = state;
+        self.finished = Some(Instant::now());
+    }
+}
+
+/// Elevated card used for floating host notifications (chat, file transfers).
+fn floating_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgb(22, 27, 34))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 60, 82)))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(14))
+        .shadow(egui::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(140),
+        })
+}
+
+/// Horizontal offset for a card sliding in from the right during its first 250 ms.
+fn slide_offset(ctx: &egui::Context, created: Instant, distance: f32) -> f32 {
+    let t = (created.elapsed().as_secs_f32() / 0.25).min(1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    (1.0 - (1.0 - (1.0 - t).powi(3))) * distance
+}
+
+/// Draws one transfer card; returns true when the user dismissed it.
+fn render_transfer_card(ui: &mut egui::Ui, t: &HostTransferCard) -> bool {
+    let mut dismissed = false;
+    let (icon, icon_color, headline) = match (&t.state, t.outgoing) {
+        (_, true) => ("↑", egui::Color32::from_rgb(251, 191, 36), "Sending file to viewer"),
+        (TransferCardState::Receiving, _) => ("↓", egui::Color32::from_rgb(96, 165, 250), "Receiving file"),
+        (TransferCardState::Verifying(_), _) => ("↓", egui::Color32::from_rgb(96, 165, 250), "Checking file…"),
+        (TransferCardState::Done, _) => ("✓", egui::Color32::from_rgb(52, 211, 153), "File received"),
+        (TransferCardState::Failed(_), _) => ("!", egui::Color32::from_rgb(248, 113, 113), "Transfer failed"),
+    };
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(10), icon_color.gamma_multiply(0.18));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::proportional(18.0),
+            icon_color,
+        );
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(headline).small().color(icon_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("×").size(18.0)).frame(false)).on_hover_text("Dismiss").clicked() {
+                        dismissed = true;
+                    }
+                });
+            });
+            ui.add(egui::Label::new(egui::RichText::new(&t.file_name).strong()).truncate());
+            let who = if t.outgoing { "to" } else { "from" };
+            ui.label(
+                egui::RichText::new(format!("{who} {} · {}", t.peer, format_size(t.total)))
+                    .small()
+                    .weak(),
+            );
+        });
+    });
+    match &t.state {
+        TransferCardState::Receiving | TransferCardState::Verifying(_) if !t.outgoing => {
+            ui.add_space(6.0);
+            let frac = if t.total == 0 { 1.0 } else { t.received as f32 / t.total as f32 };
+            ui.add(egui::ProgressBar::new(frac).desired_height(6.0).corner_radius(3.0));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{:.0}% · {} of {}",
+                    frac * 100.0,
+                    format_size(t.received),
+                    format_size(t.total)
+                ))
+                .small()
+                .weak(),
+            );
+        }
+        TransferCardState::Failed(reason) => {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(reason)
+                    .small()
+                    .color(egui::Color32::from_rgb(248, 113, 113)),
+            );
+        }
+        TransferCardState::Done if !t.outgoing => {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Open").clicked() {
+                    open_in_file_manager(&t.target, false);
+                }
+                let reveal = if cfg!(target_os = "macos") {
+                    "Show in Finder"
+                } else if cfg!(windows) {
+                    "Show in Explorer"
+                } else {
+                    "Show in folder"
+                };
+                if ui.button(reveal).clicked() {
+                    open_in_file_manager(&t.target, true);
+                }
+            });
+        }
+        _ => {}
+    }
+    dismissed
+}
+
+/// Opens a file with its default app, or reveals it in Finder / Explorer.
+fn open_in_file_manager(path: &Path, reveal: bool) {
+    let res = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(path).spawn()
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("explorer");
+        if reveal {
+            c.arg(format!("/select,{}", path.display()));
+        } else {
+            c.arg(path);
+        }
+        c.spawn()
+    } else {
+        let target = if reveal { path.parent().unwrap_or(path) } else { path };
+        std::process::Command::new("xdg-open").arg(target).spawn()
+    };
+    if let Err(e) = res {
+        tracing::warn!("could not open {}: {e}", path.display());
     }
 }
 

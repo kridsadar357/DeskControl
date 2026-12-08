@@ -64,7 +64,8 @@ pub fn default_download_dir() -> PathBuf {
 }
 
 pub fn list_directory(path: Option<&str>) -> (String, Vec<FileEntry>, Option<String>) {
-    let trimmed = path.unwrap_or("").trim();
+    let normalized = normalize_remote_path(path.unwrap_or("").trim());
+    let trimmed = normalized.as_ref();
     if trimmed.is_empty() {
         #[allow(unused_mut)]
         let mut entries: Vec<FileEntry> = Vec::new();
@@ -177,12 +178,24 @@ pub fn compute_file_sha256(path: &Path) -> Result<(u64, [u8; 32])> {
     Ok((total_size, hasher.finalize().into()))
 }
 
-fn resolve_target_path(raw: &str) -> PathBuf {
-    let p = Path::new(raw);
+/// Viewers (e.g. the PWA) may build host paths with Windows `\` separators. On
+/// macOS/Linux hosts, turn `/Users/me/Downloads\file.png` into `/Users/me/Downloads/file.png`
+/// instead of creating a file literally named `Downloads\file.png`.
+fn normalize_remote_path(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) && raw.starts_with('/') && raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+pub fn resolve_target_path(raw: &str) -> PathBuf {
+    let raw = normalize_remote_path(raw);
+    let p = Path::new(raw.as_ref());
     if p.is_absolute() {
         p.to_path_buf()
     } else {
-        default_download_dir().join(sanitize_filename(raw))
+        default_download_dir().join(sanitize_filename(&raw))
     }
 }
 
@@ -778,6 +791,18 @@ impl FileTransferManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn backslash_paths_from_viewers_map_to_unix_dirs() {
+        assert_eq!(
+            resolve_target_path("/Users/me/Downloads\\IMG_1.png"),
+            PathBuf::from("/Users/me/Downloads/IMG_1.png")
+        );
+        assert_eq!(normalize_remote_path("/Users\\me"), "/Users/me");
+        // Relative names still land in the download dir.
+        assert_eq!(resolve_target_path("a.txt"), default_download_dir().join("a.txt"));
+    }
 
     #[tokio::test]
     async fn resumable_file_transfer_resumes_from_partial_offset() {

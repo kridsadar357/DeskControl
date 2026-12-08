@@ -1143,6 +1143,11 @@ filesDrivesBtn.onclick = () => requestRemoteDir(null);
 filesRefreshBtn.onclick = () => requestRemoteDir(session?.remoteDir || null);
 filesUpBtn.onclick = () => {
   if (!session || !session.remoteDir) return requestRemoteDir(null);
+  // macOS/Linux hosts use "/" paths; Windows hosts use "C:\\..." paths.
+  if (session.remoteDir.startsWith('/')) {
+    const up = session.remoteDir.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/';
+    return requestRemoteDir(up);
+  }
   const parts = session.remoteDir.replace(/[\\/]+$/, '').split(/[\\/]/);
   if (parts.length <= 1) return requestRemoteDir(null);
   parts.pop();
@@ -1158,7 +1163,8 @@ fileUploadInput.onchange = async () => {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const hash = sha256(bytes);
   const tid = session.nextTransferId++;
-  const sep = session.remoteDir.endsWith('\\') || session.remoteDir.endsWith('/') ? '' : '\\';
+  const hostSep = session.remoteDir.startsWith('/') ? '/' : '\\';
+  const sep = session.remoteDir.endsWith('\\') || session.remoteDir.endsWith('/') ? '' : hostSep;
   const targetPath = session.remoteDir ? `${session.remoteDir}${sep}${file.name}` : file.name;
   filesStatusEl.textContent = `Uploading ${file.name} (${formatBytes(bytes.length)})...`;
   sendSession({
