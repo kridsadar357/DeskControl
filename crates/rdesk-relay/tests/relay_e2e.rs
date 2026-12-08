@@ -257,3 +257,33 @@ async fn relay_routes_noise_e2e_handshake_and_healthcheck() {
     let _ = AuthStatus::Accepted;
     let _ = Arc::new(());
 }
+
+#[tokio::test]
+async fn relay_serves_separate_windows_and_macos_update_manifests() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = RelayServer::new(None);
+    tokio::spawn(async move {
+        let _ = server.run_with_listener(listener).await;
+    });
+
+    async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    // With no files in /app/downloads the built-in fallbacks are served.
+    let win = get(addr, "/update.json").await;
+    assert!(win.starts_with("HTTP/1.1 200 OK"), "{win}");
+    assert!(win.contains("rdesk.exe"));
+    let mac = get(addr, "/update-macos.json").await;
+    assert!(mac.starts_with("HTTP/1.1 200 OK"), "{mac}");
+    assert!(mac.contains("DeskControl-macos.dmg"));
+    assert!(!mac.contains("rdesk.exe"));
+}
