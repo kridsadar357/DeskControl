@@ -32,14 +32,21 @@ $WshShell = New-Object -ComObject WScript.Shell
 $DesktopShortcut = $WshShell.CreateShortcut([Environment]::GetFolderPath("CommonDesktopDirectory") + "\DeskControl.lnk")
 $DesktopShortcut.TargetPath = $InstalledExe
 $DesktopShortcut.WorkingDirectory = $InstallDir
+$DesktopShortcut.IconLocation = "$InstalledExe,0"
 $DesktopShortcut.Description = "DeskControl Encrypted Remote Desktop"
 $DesktopShortcut.Save()
 
 $StartMenuShortcut = $WshShell.CreateShortcut([Environment]::GetFolderPath("CommonPrograms") + "\DeskControl.lnk")
 $StartMenuShortcut.TargetPath = $InstalledExe
 $StartMenuShortcut.WorkingDirectory = $InstallDir
+$StartMenuShortcut.IconLocation = "$InstalledExe,0"
 $StartMenuShortcut.Description = "DeskControl Encrypted Remote Desktop"
 $StartMenuShortcut.Save()
+
+# Refresh Windows Shell icon cache so Desktop shortcut updates immediately
+if (Test-Path "$env:SystemRoot\System32\ie4uinit.exe") {
+    & "$env:SystemRoot\System32\ie4uinit.exe" -show 2>$null
+}
 
 Write-Host "[4/4] Installing & starting DeskControl Windows Service..." -ForegroundColor Cyan
 & $InstalledExe --install-service
