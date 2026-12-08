@@ -14,6 +14,15 @@ use sha2::{Digest, Sha256};
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLIPBOARD_PNG_BYTES: usize = 12 * 1024 * 1024;
 
+/// Serializes all system-clipboard access in this process. Each host session runs its own
+/// watcher thread; on macOS NSPasteboard is not safe to use from several threads at once
+/// (concurrent sessions crashed in `-[NSPasteboard _updateTypeCacheIfNeeded]`).
+static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
+    CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn hash_text(text: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"txt:");
@@ -67,6 +76,7 @@ impl ClipboardSyncHandle {
             .name("rdesk-clipboard-watch".into())
             .spawn(move || {
                 // Seed initial clipboard hash so connecting doesn't immediately overwrite peer clipboard
+                let seed_guard = clipboard_lock();
                 if let Ok(mut cb) = Clipboard::new() {
                     if let Ok(t) = cb.get_text() {
                         *lh.lock().unwrap() = Some(hash_text(&t));
@@ -75,11 +85,14 @@ impl ClipboardSyncHandle {
                     }
                 }
 
+                drop(seed_guard);
+
                 while !st.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(450));
                     if st.load(Ordering::Relaxed) {
                         break;
                     }
+                    let _clip_guard = clipboard_lock();
                     let Ok(mut cb) = Clipboard::new() else {
                         continue;
                     };
@@ -142,6 +155,7 @@ impl ClipboardSyncHandle {
                 }
                 let h = hash_text(text);
                 *self.last_hash.lock().unwrap() = Some(h);
+                let _clip_guard = clipboard_lock();
                 if let Ok(mut cb) = Clipboard::new() {
                     let _ = cb.set_text(text.clone());
                 }
@@ -153,6 +167,7 @@ impl ClipboardSyncHandle {
                 if let Ok((w, h, rgba)) = decode_png_to_rgba(png_bytes) {
                     let digest = hash_rgba(w as usize, h as usize, &rgba);
                     *self.last_hash.lock().unwrap() = Some(digest);
+                    let _clip_guard = clipboard_lock();
                     if let Ok(mut cb) = Clipboard::new() {
                         let _ = cb.set_image(ImageData {
                             width: w as usize,

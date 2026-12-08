@@ -13,6 +13,7 @@ use rdesk_core::crypto::{
 use rdesk_core::protocol::{
     decode_versioned, encode_versioned, AuthMode, AuthStatus, DirectCandidates, MonitorInfo,
     PeerId, RelayMessage, SessionMessage, SessionPermissions, DIRECT_MAGIC, PROTOCOL_VERSION,
+    InputEvent, ShareMember, ShareRole, ShareState,
 };
 use rdesk_core::transport::{build_local_candidates, normalize_relay_ws_url, read_framed, write_framed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -288,6 +289,8 @@ struct SharedState {
     udp_sessions: RwLock<HashMap<u64, Arc<UdpPunchChannel>>>,
     pending_consents: RwLock<HashMap<u64, oneshot::Sender<ConsentDecision>>>,
     active_host_sessions: RwLock<HashMap<u64, ActiveSessionControl>>,
+    /// Shared sessions keyed by the owner's session id.
+    share_groups: StdMutex<HashMap<u64, ShareGroup>>,
     active_viewer_sessions: RwLock<HashMap<u64, mpsc::Sender<SessionMessage>>>,
     viewer_files: crate::files::FileTransferManager,
     tcp_port: RwLock<u16>,
@@ -299,6 +302,158 @@ struct SharedState {
 struct ConnectAckInfo {
     session_id: u64,
     direct_candidates: DirectCandidates,
+}
+
+struct ShareMemberEntry {
+    name: String,
+    peer_id: String,
+    role: ShareRole,
+    admitted: bool,
+    wants_control: bool,
+    tx: mpsc::Sender<SessionMessage>,
+    admit_tx: Option<oneshot::Sender<bool>>,
+}
+
+/// One owner session shared with several member sessions. Video is encoded once by the
+/// owner's worker and fanned out; members' input reaches the owner's worker only while
+/// they hold control. Only the owner (or the host) can end the shared session.
+struct ShareGroup {
+    code: String,
+    owner_name: String,
+    owner_tx: mpsc::Sender<SessionMessage>,
+    owner_can_input: bool,
+    worker: crate::host_session::HostWorkerHandle,
+    fanout: crate::host_session::VideoFanout,
+    members: BTreeMap<u64, ShareMemberEntry>,
+    controller: Option<u64>,
+}
+
+impl ShareGroup {
+    fn state_for(&self, you: u64) -> ShareState {
+        ShareState {
+            active: true,
+            owner_name: self.owner_name.clone(),
+            you,
+            controller: self.controller,
+            members: self
+                .members
+                .iter()
+                // Members only see who is actually in; the owner also sees pending requests.
+                .filter(|(_, m)| you == 0 || m.admitted)
+                .map(|(id, m)| ShareMember {
+                    member_id: *id,
+                    name: m.name.clone(),
+                    peer_id: m.peer_id.clone(),
+                    role: m.role,
+                    admitted: m.admitted,
+                    wants_control: m.wants_control,
+                })
+                .collect(),
+        }
+    }
+
+    fn broadcast(&self) {
+        let _ = self.owner_tx.try_send(SessionMessage::ShareState(self.state_for(0)));
+        for (id, m) in &self.members {
+            if m.admitted {
+                let _ = m.tx.try_send(SessionMessage::ShareState(self.state_for(*id)));
+            }
+        }
+    }
+
+    /// Changes who holds keyboard/mouse; releases held keys so nothing stays pressed.
+    fn set_controller(&mut self, who: Option<u64>) {
+        if self.controller != who {
+            self.worker.send(crate::host_session::HostWorkerCmd::InjectInput(
+                InputEvent::ReleaseAllModifiers,
+            ));
+            self.controller = who;
+        }
+        if let Some(id) = who {
+            if let Some(m) = self.members.get_mut(&id) {
+                m.wants_control = false;
+            }
+        }
+    }
+
+    fn remove_member(&mut self, id: u64) {
+        self.members.remove(&id);
+        if let Ok(mut f) = self.fanout.lock() {
+            f.retain(|(sid, _)| *sid != id);
+        }
+        if self.controller == Some(id) {
+            self.set_controller(None);
+        }
+    }
+}
+
+/// Human-friendly share code, e.g. `DC-7KQ2-M9XA-4HWT` (60 bits, no ambiguous characters).
+fn generate_share_code() -> String {
+    use rand::Rng;
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+    let mut rng = rand::thread_rng();
+    let mut out = String::from("DC");
+    for _ in 0..3 {
+        out.push('-');
+        for _ in 0..4 {
+            out.push(ALPHABET[rng.gen_range(0..ALPHABET.len())] as char);
+        }
+    }
+    out
+}
+
+fn normalize_share_code(raw: &str) -> String {
+    let compact: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let body = compact.strip_prefix("DC").unwrap_or(&compact);
+    if body.len() != 12 {
+        return compact;
+    }
+    format!("DC-{}-{}-{}", &body[0..4], &body[4..8], &body[8..12])
+}
+
+fn end_share_member(shared: &SharedState, owner_sid: u64, member_sid: u64) {
+    if let Some(g) = shared.share_groups.lock().unwrap().get_mut(&owner_sid) {
+        g.remove_member(member_sid);
+        g.broadcast();
+    }
+}
+
+async fn cancel_host_session(shared: &SharedState, session_id: u64, reason: &str) {
+    if let Some(ctrl) = shared.active_host_sessions.write().await.get_mut(&session_id) {
+        if let Some(tx) = ctrl.cancel_tx.take() {
+            let _ = tx.send(reason.to_string());
+        }
+    }
+}
+
+/// Ends a shared session: every member is disconnected.
+async fn end_share_group(shared: &SharedState, owner_sid: u64, reason: &str) {
+    let group = shared.share_groups.lock().unwrap().remove(&owner_sid);
+    if let Some(g) = group {
+        if let Ok(mut f) = g.fanout.lock() {
+            f.clear();
+        }
+        g.worker.send(crate::host_session::HostWorkerCmd::InjectInput(
+            InputEvent::ReleaseAllModifiers,
+        ));
+        for (id, m) in g.members {
+            if let Some(tx) = m.admit_tx {
+                let _ = tx.send(false);
+            }
+            cancel_host_session(shared, id, reason).await;
+        }
+        let _ = g.owner_tx.try_send(SessionMessage::ShareState(ShareState {
+            active: false,
+            owner_name: g.owner_name,
+            you: 0,
+            controller: None,
+            members: Vec::new(),
+        }));
+    }
 }
 
 struct ActiveSessionControl {
@@ -359,6 +514,7 @@ pub fn spawn_network_engine_with_mode(
         udp_sessions: RwLock::new(HashMap::new()),
         pending_consents: RwLock::new(HashMap::new()),
         active_host_sessions: RwLock::new(HashMap::new()),
+        share_groups: StdMutex::new(HashMap::new()),
         active_viewer_sessions: RwLock::new(HashMap::new()),
         viewer_files: viewer_files.clone(),
         tcp_port: RwLock::new(0),
@@ -1791,6 +1947,283 @@ async fn run_host_incoming_session(
     let host_name = cfg.device_name.clone();
     let host_os = std::env::consts::OS.to_string();
 
+    if matches!(mode, AuthMode::ShareJoin) {
+        // ── Shared-session member: admitted by the owner, never by the host's own policy ──
+        let code = normalize_share_code(password.as_deref().unwrap_or(""));
+        let owner_sid = shared
+            .share_groups
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, g)| g.code == code)
+            .map(|(sid, _)| *sid);
+        let Some(owner_sid) = owner_sid else {
+            let wait = shared
+                .rate_limiter
+                .lock()
+                .unwrap()
+                .record_failure(&rl_key)
+                .unwrap_or(2);
+            let _ = send_encrypted(
+                &enc,
+                &link.tx,
+                &SessionMessage::AuthStatusUpdate {
+                    status: AuthStatus::InvalidCredentials { retry_after_secs: wait },
+                    permissions: requested_permissions,
+                    monitors: Vec::new(),
+                    host_name,
+                    host_os,
+                },
+            )
+            .await;
+            return;
+        };
+        let _ = send_encrypted(
+            &enc,
+            &link.tx,
+            &SessionMessage::AuthStatusUpdate {
+                status: AuthStatus::WaitingHostConsent,
+                permissions: requested_permissions,
+                monitors: Vec::new(),
+                host_name: host_name.clone(),
+                host_os: host_os.clone(),
+            },
+        )
+        .await;
+
+        let (out_msg_tx, mut out_msg_rx) = mpsc::channel::<SessionMessage>(256);
+        let (admit_tx, admit_rx) = oneshot::channel::<bool>();
+        let owner_name = {
+            let mut groups = shared.share_groups.lock().unwrap();
+            let Some(g) = groups.get_mut(&owner_sid) else { return };
+            g.members.insert(
+                session_id,
+                ShareMemberEntry {
+                    name: client_name.clone(),
+                    peer_id: peer_info.peer_id.compact(),
+                    role: ShareRole::Viewer,
+                    admitted: false,
+                    wants_control: false,
+                    tx: out_msg_tx.clone(),
+                    admit_tx: Some(admit_tx),
+                },
+            );
+            let _ = g.owner_tx.try_send(SessionMessage::ShareJoinRequest {
+                member_id: session_id,
+                name: client_name.clone(),
+                peer_id: peer_info.peer_id.compact(),
+            });
+            g.broadcast();
+            g.owner_name.clone()
+        };
+
+        let admitted = tokio::time::timeout(Duration::from_secs(120), admit_rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+        let attach = {
+            let mut groups = shared.share_groups.lock().unwrap();
+            match groups.get_mut(&owner_sid) {
+                Some(g) if admitted => {
+                    if let Some(m) = g.members.get_mut(&session_id) {
+                        m.admitted = true;
+                    }
+                    if let Ok(mut f) = g.fanout.lock() {
+                        f.push((session_id, out_msg_tx.clone()));
+                    }
+                    g.worker.send(crate::host_session::HostWorkerCmd::RequestKeyframe);
+                    g.broadcast();
+                    Some(g.worker.clone())
+                }
+                Some(g) => {
+                    g.remove_member(session_id);
+                    g.broadcast();
+                    None
+                }
+                None => None,
+            }
+        };
+        let Some(owner_worker) = attach else {
+            let _ = send_encrypted(
+                &enc,
+                &link.tx,
+                &SessionMessage::AuthStatusUpdate {
+                    status: AuthStatus::Denied("the session owner did not let you in".into()),
+                    permissions: requested_permissions,
+                    monitors: Vec::new(),
+                    host_name,
+                    host_os,
+                },
+            )
+            .await;
+            return;
+        };
+        shared.rate_limiter.lock().unwrap().record_success(&rl_key);
+        crate::audit::notify_audit(
+            cfg.webhook_url.as_deref(),
+            "ShareJoined",
+            &format!("{} ({}) joined {}'s shared session", client_name, peer_info.peer_id, owner_name),
+        );
+
+        // Members watch and, when handed control, use keyboard/mouse. Nothing else.
+        let member_perms = SessionPermissions {
+            allow_input: true,
+            allow_clipboard: false,
+            allow_file_transfer: false,
+            allow_audio: false,
+        };
+        if send_encrypted(
+            &enc,
+            &link.tx,
+            &SessionMessage::AuthStatusUpdate {
+                status: AuthStatus::Accepted,
+                permissions: member_perms,
+                monitors: crate::host_session::host_monitors(),
+                host_name,
+                host_os,
+            },
+        )
+        .await
+        .is_err()
+        {
+            end_share_member(&shared, owner_sid, session_id);
+            return;
+        }
+        if let Some(g) = shared.share_groups.lock().unwrap().get(&owner_sid) {
+            let _ = out_msg_tx.try_send(SessionMessage::ShareState(g.state_for(session_id)));
+        }
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<String>();
+        shared.active_host_sessions.write().await.insert(
+            session_id,
+            ActiveSessionControl {
+                outbound_tx: out_msg_tx.clone(),
+                cancel_tx: Some(cancel_tx),
+            },
+        );
+        let _ = host_tx.send(HostEvent::SessionStarted(ActiveHostSessionInfo {
+            session_id,
+            peer_id: peer_info.peer_id,
+            client_name: format!("{client_name} (shared by {owner_name})"),
+            fingerprint: peer_info.fingerprint,
+            session_sas: peer_info.session_sas,
+            transport,
+            permissions: member_perms,
+        }));
+        repaint();
+
+        let enc_out = enc.clone();
+        let link_tx_out = link.tx.clone();
+        let out_task = tokio::spawn(async move {
+            while let Some(msg) = out_msg_rx.recv().await {
+                if send_encrypted(&enc_out, &link_tx_out, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let holds_control = |shared: &SharedState| {
+            shared
+                .share_groups
+                .lock()
+                .unwrap()
+                .get(&owner_sid)
+                .map(|g| g.controller == Some(session_id))
+                .unwrap_or(false)
+        };
+        let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
+        let mut end_reason = "left the shared session".to_string();
+        loop {
+            tokio::select! {
+                res = &mut cancel_rx => {
+                    if let Ok(r) = res {
+                        end_reason = r;
+                    }
+                    let _ = out_msg_tx.send(SessionMessage::Disconnect { reason: end_reason.clone() }).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    break;
+                }
+                maybe_pkt = link.rx.recv() => {
+                    let Some(pkt) = maybe_pkt else { break };
+                    let msg = match dec.decrypt_packet(&pkt) {
+                        Ok(Some(plain)) => match decode_versioned::<SessionMessage>(&plain) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                end_reason = format!("protocol error: {e}");
+                                break;
+                            }
+                        },
+                        Ok(None) => continue,
+                        Err(e) => {
+                            end_reason = format!("decrypt error: {e}");
+                            break;
+                        }
+                    };
+                    match msg {
+                        SessionMessage::Ping { ts_ms } => {
+                            let _ = out_msg_tx.try_send(SessionMessage::Pong { ts_ms });
+                        }
+                        SessionMessage::RequestKeyframe => {
+                            if last_kf_req.elapsed() >= Duration::from_millis(800) {
+                                last_kf_req = std::time::Instant::now();
+                                owner_worker.send(crate::host_session::HostWorkerCmd::RequestKeyframe);
+                            }
+                        }
+                        SessionMessage::Input(ev) => {
+                            if holds_control(&shared) {
+                                owner_worker.send(crate::host_session::HostWorkerCmd::InjectInput(ev));
+                            }
+                        }
+                        SessionMessage::SelectMonitor { monitor_index } => {
+                            if holds_control(&shared) {
+                                owner_worker.send(crate::host_session::HostWorkerCmd::SelectMonitor(monitor_index));
+                            }
+                        }
+                        SessionMessage::ShareRequestControl => {
+                            if let Some(g) = shared.share_groups.lock().unwrap().get_mut(&owner_sid) {
+                                let is_controller = g.members.get(&session_id).map(|m| m.role) == Some(ShareRole::Controller);
+                                if is_controller && g.controller.is_none() && g.owner_can_input {
+                                    g.set_controller(Some(session_id));
+                                } else if let Some(m) = g.members.get_mut(&session_id) {
+                                    m.wants_control = true;
+                                }
+                                g.broadcast();
+                            }
+                        }
+                        SessionMessage::ShareReleaseControl => {
+                            if let Some(g) = shared.share_groups.lock().unwrap().get_mut(&owner_sid) {
+                                if g.controller == Some(session_id) {
+                                    g.set_controller(None);
+                                }
+                                if let Some(m) = g.members.get_mut(&session_id) {
+                                    m.wants_control = false;
+                                }
+                                g.broadcast();
+                            }
+                        }
+                        // A member's Disconnect only means "I leave"; the session belongs to the owner.
+                        SessionMessage::Disconnect { .. } => break,
+                        // Clipboard, files, commands, OCR, lock/reboot, etc. are owner-only.
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        end_share_member(&shared, owner_sid, session_id);
+        out_task.abort();
+        shared.active_host_sessions.write().await.remove(&session_id);
+        shared.relay_session_rx.write().await.remove(&session_id);
+        shared.udp_sessions.write().await.remove(&session_id);
+        let _ = relay_tx
+            .send(RelayMessage::CloseSession { session_id, reason: end_reason.clone() })
+            .await;
+        let _ = host_tx.send(HostEvent::SessionEnded { session_id, reason: end_reason });
+        repaint();
+        return;
+    }
+
     let granted_permissions = match mode {
         AuthMode::Unattended => {
             if !cfg.unattended_enabled {
@@ -2012,6 +2445,8 @@ async fn run_host_incoming_session(
                 requested_permissions
             }
         }
+        // Handled (and returned) above.
+        AuthMode::ShareJoin => return,
         AuthMode::Attended => {
             let otp_verified = if cfg.require_otp_for_attended {
                 let ok = password
@@ -2195,6 +2630,7 @@ async fn run_host_incoming_session(
     );
 
     let audit_peer_desc = format!("{} ({})", client_name, peer_info.peer_id);
+    let owner_display_name = client_name.clone();
     let _ = host_tx.send(HostEvent::SessionStarted(ActiveHostSessionInfo {
         session_id,
         peer_id: peer_info.peer_id,
@@ -2362,6 +2798,95 @@ async fn run_host_incoming_session(
                                 let _ = tx_out.send(msg).await;
                             });
                         }
+                        Ok(SessionMessage::ShareStart) => {
+                            let code = {
+                                let mut groups = shared.share_groups.lock().unwrap();
+                                if let Some(g) = groups.get(&session_id) {
+                                    g.code.clone()
+                                } else {
+                                    let code = generate_share_code();
+                                    groups.insert(
+                                        session_id,
+                                        ShareGroup {
+                                            code: code.clone(),
+                                            owner_name: owner_display_name.clone(),
+                                            owner_tx: out_msg_tx.clone(),
+                                            owner_can_input: granted_permissions.allow_input,
+                                            worker: worker.handle(),
+                                            fanout: worker.fanout(),
+                                            members: BTreeMap::new(),
+                                            controller: None,
+                                        },
+                                    );
+                                    crate::audit::notify_audit(
+                                        cfg.webhook_url.as_deref(),
+                                        "ShareStarted",
+                                        &format!("{audit_peer_desc} started sharing their session"),
+                                    );
+                                    code
+                                }
+                            };
+                            let _ = out_msg_tx.try_send(SessionMessage::ShareInfo { share_code: code });
+                            if let Some(g) = shared.share_groups.lock().unwrap().get(&session_id) {
+                                g.broadcast();
+                            }
+                        }
+                        Ok(SessionMessage::ShareStop) => {
+                            end_share_group(&shared, session_id, "the owner stopped sharing").await;
+                        }
+                        Ok(SessionMessage::ShareAdmit { member_id, admit }) => {
+                            let mut groups = shared.share_groups.lock().unwrap();
+                            if let Some(g) = groups.get_mut(&session_id) {
+                                if let Some(tx) = g.members.get_mut(&member_id).and_then(|m| m.admit_tx.take()) {
+                                    let _ = tx.send(admit);
+                                }
+                            }
+                        }
+                        Ok(SessionMessage::ShareSetRole { member_id, role }) => {
+                            if let Some(g) = shared.share_groups.lock().unwrap().get_mut(&session_id) {
+                                if let Some(m) = g.members.get_mut(&member_id) {
+                                    m.role = role;
+                                }
+                                if role == ShareRole::Viewer && g.controller == Some(member_id) {
+                                    g.set_controller(None);
+                                }
+                                g.broadcast();
+                            }
+                        }
+                        Ok(SessionMessage::ShareGiveControl { member_id }) => {
+                            if let Some(g) = shared.share_groups.lock().unwrap().get_mut(&session_id) {
+                                let valid = member_id
+                                    .map(|id| g.members.get(&id).map(|m| m.admitted).unwrap_or(false))
+                                    .unwrap_or(true);
+                                // Members can never get more than the owner was granted.
+                                if valid && (member_id.is_none() || g.owner_can_input) {
+                                    g.set_controller(member_id);
+                                }
+                                g.broadcast();
+                            }
+                        }
+                        Ok(SessionMessage::ShareKick { member_id }) => {
+                            let is_member = shared
+                                .share_groups
+                                .lock()
+                                .unwrap()
+                                .get(&session_id)
+                                .map(|g| g.members.contains_key(&member_id))
+                                .unwrap_or(false);
+                            if is_member {
+                                if let Some(tx) = shared
+                                    .share_groups
+                                    .lock()
+                                    .unwrap()
+                                    .get_mut(&session_id)
+                                    .and_then(|g| g.members.get_mut(&member_id))
+                                    .and_then(|m| m.admit_tx.take())
+                                {
+                                    let _ = tx.send(false);
+                                }
+                                cancel_host_session(&shared, member_id, "removed by the session owner").await;
+                            }
+                        }
                         Ok(SessionMessage::Disconnect { reason }) => {
                             end_reason = reason;
                             break;
@@ -2385,6 +2910,8 @@ async fn run_host_incoming_session(
         }
     }
 
+    // The owner leaving ends the shared session for everyone.
+    end_share_group(&shared, session_id, "the session owner disconnected").await;
     drop(worker);
     out_task.abort();
     shared.active_host_sessions.write().await.remove(&session_id);
@@ -2610,6 +3137,185 @@ mod tests {
             }
         };
         assert!(ended_reason.contains("disconnect everyone"));
+    }
+
+    /// Manual test harness (never runs in CI): a host on a local relay that auto-accepts
+    /// consent, for clicking through the PWA by hand.
+    ///   RDESK_HARNESS_RELAY=ws://127.0.0.1:7480/ws cargo test -p rdesk-app --release \
+    ///     manual_share_host_harness -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn manual_share_host_harness() {
+        let relay_url = std::env::var("RDESK_HARNESS_RELAY").expect("set RDESK_HARNESS_RELAY");
+        let rt = tokio::runtime::Handle::current();
+        let host_id = IdentityKeys::generate();
+        let mut cfg = AppConfig::default();
+        cfg.relay_url = relay_url;
+        cfg.direct_tcp_port = 0;
+        cfg.device_name = "Harness Host".into();
+        let (h_ev_tx, mut h_ev_rx) = mpsc::unbounded_channel();
+        let (h_v_tx, _) = mpsc::unbounded_channel();
+        let host = spawn_network_engine(&rt, host_id.clone(), cfg, "HARNESS1".into(), h_ev_tx, h_v_tx, Arc::new(|| {}));
+        println!("HARNESS host id={} otp=HARNESS1", host_id.peer_id.compact());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1800);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, h_ev_rx.recv()).await {
+            match ev {
+                HostEvent::ConsentRequested(r) => {
+                    println!("HARNESS accept {} ({})", r.client_name, r.peer_id);
+                    host.respond_consent(r.session_id, ConsentDecision::Accept(SessionPermissions::default()));
+                }
+                HostEvent::SessionStarted(i) => println!("HARNESS started {} {}", i.session_id, i.client_name),
+                HostEvent::SessionEnded { session_id, reason } => println!("HARNESS ended {session_id}: {reason}"),
+                HostEvent::OtpRotated(_) => {}
+                other => println!("HARNESS {other:?}"),
+            }
+        }
+    }
+
+    /// Shared session: owner shares, a member joins with the code and must be admitted,
+    /// gets control only when the owner hands it over, a wrong code is refused, and the
+    /// owner leaving ends the session for the member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_session_owner_admits_controls_and_ends() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let server = RelayServer::new(None);
+        tokio::spawn(async move {
+            let _ = server.run_with_listener(listener).await;
+        });
+        let relay_url = format!("ws://{relay_addr}/ws");
+        let rt = tokio::runtime::Handle::current();
+
+        let cfg_for = |url: &str| {
+            let mut c = AppConfig::default();
+            c.relay_url = url.to_string();
+            c.direct_tcp_port = 0;
+            c
+        };
+        let host_id = IdentityKeys::generate();
+        let (h_ev_tx, mut h_ev_rx) = mpsc::unbounded_channel();
+        let (h_v_tx, _) = mpsc::unbounded_channel();
+        let host = spawn_network_engine(&rt, host_id.clone(), cfg_for(&relay_url), "TEST1234".into(), h_ev_tx, h_v_tx, Arc::new(|| {}));
+
+        let mut viewer = |name: &str| {
+            let (h_tx, h_rx) = mpsc::unbounded_channel();
+            let (v_tx, v_rx) = mpsc::unbounded_channel();
+            let mut cfg = cfg_for(&relay_url);
+            cfg.device_name = name.into();
+            let h = spawn_network_engine(&rt, IdentityKeys::generate(), cfg, "UNUSED99".into(), h_tx, v_tx, Arc::new(|| {}));
+            (h, h_rx, v_rx)
+        };
+        let (owner, mut owner_h, mut owner_v) = viewer("Owner A");
+        let (member, mut member_h, mut member_v) = viewer("Member B");
+        let (stranger, mut stranger_h, mut stranger_v) = viewer("Stranger");
+
+        async fn wait_online(rx: &mut mpsc::UnboundedReceiver<HostEvent>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv()).await.expect("online").expect("closed");
+                if matches!(ev, HostEvent::RelayStatusChanged(RelayStatus::Online { .. })) {
+                    break;
+                }
+            }
+        }
+        wait_online(&mut h_ev_rx).await;
+        wait_online(&mut owner_h).await;
+        wait_online(&mut member_h).await;
+        wait_online(&mut stranger_h).await;
+
+        async fn next_msg<T>(
+            rx: &mut mpsc::UnboundedReceiver<ViewerEvent>,
+            what: &str,
+            mut pick: impl FnMut(&ViewerEvent) -> Option<T>,
+        ) -> T {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout waiting for {what}"))
+                    .expect("closed");
+                if let Some(v) = pick(&ev) {
+                    return v;
+                }
+            }
+        }
+
+        // 1. Owner connects normally (OTP + host consent).
+        owner.connect_viewer(host_id.peer_id, AuthMode::Attended, Some("TEST1234".into()), SessionPermissions::default());
+        let req = loop {
+            if let Some(HostEvent::ConsentRequested(r)) = tokio::time::timeout(Duration::from_secs(8), h_ev_rx.recv()).await.unwrap() {
+                break r;
+            }
+        };
+        host.respond_consent(req.session_id, ConsentDecision::Accept(SessionPermissions::default()));
+        let owner_sid = next_msg(&mut owner_v, "owner connected", |e| match e {
+            ViewerEvent::Connected { session_id, .. } => Some(*session_id),
+            _ => None,
+        })
+        .await;
+
+        // 2. Owner starts sharing and gets a code.
+        owner.send_viewer_message(owner_sid, SessionMessage::ShareStart);
+        let code = next_msg(&mut owner_v, "share code", |e| match e {
+            ViewerEvent::Message { msg: SessionMessage::ShareInfo { share_code }, .. } => Some(share_code.clone()),
+            _ => None,
+        })
+        .await;
+        assert!(code.starts_with("DC-") && code.len() == 17, "{code}");
+
+        // 3. A wrong code is refused without bothering the owner.
+        stranger.connect_viewer(host_id.peer_id, AuthMode::ShareJoin, Some("DC-AAAA-BBBB-CCCC".into()), SessionPermissions::default());
+        next_msg(&mut stranger_v, "stranger refused", |e| matches!(e, ViewerEvent::Disconnected { .. }).then_some(())).await;
+
+        // 4. Member joins with the code (lower-case / no dashes still works); owner admits.
+        let sloppy = code.to_lowercase().replace('-', "");
+        member.connect_viewer(host_id.peer_id, AuthMode::ShareJoin, Some(sloppy), SessionPermissions::default());
+        let member_id = next_msg(&mut owner_v, "join request", |e| match e {
+            ViewerEvent::Message { msg: SessionMessage::ShareJoinRequest { member_id, name, .. }, .. } => {
+                assert_eq!(name, "Member B");
+                Some(*member_id)
+            }
+            _ => None,
+        })
+        .await;
+        owner.send_viewer_message(owner_sid, SessionMessage::ShareAdmit { member_id, admit: true });
+        let (member_sid, perms) = next_msg(&mut member_v, "member connected", |e| match e {
+            ViewerEvent::Connected { session_id, permissions, .. } => Some((*session_id, *permissions)),
+            _ => None,
+        })
+        .await;
+        assert!(!perms.allow_clipboard && !perms.allow_file_transfer, "members get no clipboard/files");
+        next_msg(&mut member_v, "member roster", |e| match e {
+            ViewerEvent::Message { msg: SessionMessage::ShareState(st), .. }
+                if st.you == member_id && st.controller.is_none() && st.owner_name == "Owner A" => Some(()),
+            _ => None,
+        })
+        .await;
+
+        // 5. A Viewer asking for control only raises a hand; the owner then hands it over.
+        member.send_viewer_message(member_sid, SessionMessage::ShareRequestControl);
+        next_msg(&mut owner_v, "hand raised", |e| match e {
+            ViewerEvent::Message { msg: SessionMessage::ShareState(st), .. }
+                if st.controller.is_none() && st.members.iter().any(|m| m.member_id == member_id && m.wants_control) => Some(()),
+            _ => None,
+        })
+        .await;
+        owner.send_viewer_message(owner_sid, SessionMessage::ShareGiveControl { member_id: Some(member_id) });
+        next_msg(&mut member_v, "member has control", |e| match e {
+            ViewerEvent::Message { msg: SessionMessage::ShareState(st), .. } if st.controller == Some(member_id) => Some(()),
+            _ => None,
+        })
+        .await;
+
+        // 6. A member's Disconnect would only make them leave; here the OWNER leaves,
+        //    which must end the shared session for the member too.
+        owner.disconnect_viewer(owner_sid);
+        let reason = next_msg(&mut member_v, "member disconnected", |e| match e {
+            ViewerEvent::Disconnected { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+        assert!(reason.contains("owner"), "{reason}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

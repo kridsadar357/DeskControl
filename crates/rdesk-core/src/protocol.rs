@@ -211,6 +211,8 @@ pub enum RelayMessage {
 pub enum AuthMode {
     Attended,
     Unattended,
+    /// Join someone else's shared session with a share code (owner must admit).
+    ShareJoin,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -499,6 +501,74 @@ pub enum SessionMessage {
     TotpResponse {
         code: String,
     },
+
+    // ── Shared session ("watch together"): one owner session, many member sessions ──
+    // Appended at the end so older peers keep their existing variant indices.
+    /// Owner → host: start sharing this session (host replies `ShareInfo`).
+    ShareStart,
+    /// Owner → host: stop sharing; all members are disconnected.
+    ShareStop,
+    /// Host → owner: code others use to join (`AuthMode::ShareJoin`).
+    ShareInfo {
+        share_code: String,
+    },
+    /// Host → owner: a member asks to join; answer with `ShareAdmit`.
+    ShareJoinRequest {
+        member_id: u64,
+        name: String,
+        peer_id: String,
+    },
+    /// Owner → host.
+    ShareAdmit {
+        member_id: u64,
+        admit: bool,
+    },
+    /// Owner → host: Viewer (watch only) or Controller (may take control when free).
+    ShareSetRole {
+        member_id: u64,
+        role: ShareRole,
+    },
+    /// Owner → host: hand keyboard/mouse to a member; `None` takes it back.
+    ShareGiveControl {
+        member_id: Option<u64>,
+    },
+    /// Owner → host: remove a member.
+    ShareKick {
+        member_id: u64,
+    },
+    /// Member → host: ask for keyboard/mouse (granted at once for Controllers when free).
+    ShareRequestControl,
+    /// Member → host: hand keyboard/mouse back.
+    ShareReleaseControl,
+    /// Host → owner and members: current roster and who controls.
+    ShareState(ShareState),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ShareRole {
+    Viewer,
+    Controller,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareMember {
+    pub member_id: u64,
+    pub name: String,
+    pub peer_id: String,
+    pub role: ShareRole,
+    pub admitted: bool,
+    pub wants_control: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareState {
+    pub active: bool,
+    pub owner_name: String,
+    /// The receiver's own member id (0 = the receiver is the owner).
+    pub you: u64,
+    /// Member holding keyboard/mouse (`None` = only the owner).
+    pub controller: Option<u64>,
+    pub members: Vec<ShareMember>,
 }
 
 #[cfg(test)]
@@ -546,5 +616,40 @@ mod tests {
         let encoded = encode_versioned(&msg).unwrap();
         let decoded: RelayMessage = decode_versioned(&encoded).unwrap();
         assert_eq!(decoded, msg);
+    }
+}
+
+#[cfg(test)]
+mod share_wire_fixture {
+    use super::*;
+
+    /// Prints the bincode bytes of a ShareState (used to cross-check the PWA codec) and
+    /// decodes PWA-encoded messages passed in via RDESK_JS_HEX.
+    #[test]
+    #[ignore]
+    fn share_wire_cross_check() {
+        let st = SessionMessage::ShareState(ShareState {
+            active: true,
+            owner_name: "Owner ก".into(),
+            you: 42,
+            controller: Some(7),
+            members: vec![ShareMember {
+                member_id: 7,
+                name: "บี".into(),
+                peer_id: "123456789".into(),
+                role: ShareRole::Controller,
+                admitted: true,
+                wants_control: false,
+            }],
+        });
+        let bytes = encode_versioned(&st).unwrap();
+        println!("RUST_HEX={}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        if let Ok(hexes) = std::env::var("RDESK_JS_HEX") {
+            for h in hexes.split(',') {
+                let raw: Vec<u8> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect();
+                let m: SessionMessage = decode_versioned(&raw).unwrap();
+                println!("DECODED={m:?}");
+            }
+        }
     }
 }

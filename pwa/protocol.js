@@ -164,7 +164,8 @@ export function encodeVersioned(kind, msg) {
     switch (msg.type) {
       case 'AuthRequest':
         w.u32(0);
-        w.u32(msg.mode === 'Unattended' ? 1 : 0);
+        // AuthMode: 0 Attended, 1 Unattended, 2 ShareJoin (password = share code)
+        w.u32(msg.mode === 'ShareJoin' ? 2 : msg.mode === 'Unattended' ? 1 : 0);
         w.optStr(msg.password ?? null);
         w.str(msg.clientName || 'Mobile PWA');
         writePermissions(w, msg.requestedPermissions || {});
@@ -254,6 +255,37 @@ export function encodeVersioned(kind, msg) {
       case 'TotpResponse':
         w.u32(26);
         w.str(msg.code || '');
+        break;
+      // ── Shared session (tags 27-37 mirror rdesk-core SessionMessage order) ──
+      case 'ShareStart':
+        w.u32(27);
+        break;
+      case 'ShareStop':
+        w.u32(28);
+        break;
+      case 'ShareAdmit':
+        w.u32(31);
+        w.u64(msg.memberId);
+        w.bool(!!msg.admit);
+        break;
+      case 'ShareSetRole':
+        w.u32(32);
+        w.u64(msg.memberId);
+        w.u32(msg.role === 'Controller' ? 1 : 0);
+        break;
+      case 'ShareGiveControl':
+        w.u32(33);
+        if (msg.memberId == null) { w.u8(0); } else { w.u8(1); w.u64(msg.memberId); }
+        break;
+      case 'ShareKick':
+        w.u32(34);
+        w.u64(msg.memberId);
+        break;
+      case 'ShareRequestControl':
+        w.u32(35);
+        break;
+      case 'ShareReleaseControl':
+        w.u32(36);
         break;
       default:
         throw new Error(`Unsupported SessionMessage encode: ${msg.type}`);
@@ -442,6 +474,29 @@ export function decodeVersioned(kind, bytes) {
           text: r.str(),
           error: r.optStr(),
         };
+      case 29: // ShareInfo
+        return { type: 'ShareInfo', shareCode: r.str() };
+      case 30: // ShareJoinRequest
+        return { type: 'ShareJoinRequest', memberId: r.u64(), name: r.str(), peerId: r.str() };
+      case 37: { // ShareState
+        const active = r.bool();
+        const ownerName = r.str();
+        const you = r.u64();
+        const controller = r.u8() === 0 ? null : r.u64();
+        const n = r.u64();
+        const members = [];
+        for (let i = 0; i < n; i++) {
+          members.push({
+            memberId: r.u64(),
+            name: r.str(),
+            peerId: r.str(),
+            role: r.u32() === 1 ? 'Controller' : 'Viewer',
+            admitted: r.bool(),
+            wantsControl: r.bool(),
+          });
+        }
+        return { type: 'ShareState', active, ownerName, you, controller, members };
+      }
       default:
         return { type: 'Other', tag };
     }
