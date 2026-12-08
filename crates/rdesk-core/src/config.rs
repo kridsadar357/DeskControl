@@ -71,7 +71,7 @@ impl Default for AppConfig {
             audio_enabled: false,
             device_name: host,
             check_updates: true,
-            update_manifest_url: "https://api.github.com/repos/tardev/rdesk/releases/latest".to_string(),
+            update_manifest_url: "https://rdesk-relay.riki-api.online/update.json".to_string(),
             recent_peers: Vec::new(),
         }
     }
@@ -153,7 +153,14 @@ pub fn load_or_create_identity(dir: &Path) -> Result<IdentityKeys> {
 pub fn load_config(dir: &Path) -> AppConfig {
     let path = dir.join("config.json");
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            if cfg.update_manifest_url.trim().is_empty()
+                || cfg.update_manifest_url == "https://api.github.com/repos/tardev/rdesk/releases/latest"
+            {
+                cfg.update_manifest_url =
+                    "https://rdesk-relay.riki-api.online/update.json".to_string();
+                let _ = save_config(dir, &cfg);
+            }
             return cfg;
         }
     }

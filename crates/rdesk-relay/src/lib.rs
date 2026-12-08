@@ -100,6 +100,20 @@ impl RelayServer {
                 .split('?')
                 .next()
                 .unwrap_or("/");
+            if req_path == "/update.json" {
+                let bytes = match tokio::fs::read("/app/downloads/update.json").await {
+                    Ok(b) => b,
+                    Err(_) => br#"{"version":"0.1.0","notes":"DeskControl v0.1.0","download_url":"https://rdesk-relay.riki-api.online/downloads/rdesk.exe"}"#.to_vec(),
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(hdr.as_bytes()).await?;
+                stream.write_all(&bytes).await?;
+                stream.shutdown().await?;
+                return Ok(());
+            }
             if let Some(fname) = req_path.strip_prefix("/downloads/") {
                 if !fname.is_empty() && !fname.contains('/') && !fname.contains('\\') && !fname.contains("..") {
                     let fpath = std::path::Path::new("/app/downloads").join(fname);
