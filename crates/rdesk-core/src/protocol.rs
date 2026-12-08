@@ -373,6 +373,11 @@ pub enum FileMessage {
         sha256: [u8; 32],
         start_offset: u64,
     },
+    DownloadRequest {
+        transfer_id: u64,
+        remote_path: String,
+        local_target_path: String,
+    },
     Chunk {
         transfer_id: u64,
         offset: u64,

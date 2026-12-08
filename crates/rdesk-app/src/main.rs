@@ -1,5 +1,7 @@
 mod capture;
+mod clipboard;
 mod codec;
+mod files;
 mod host_session;
 mod input;
 mod net;

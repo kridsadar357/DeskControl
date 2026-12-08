@@ -2,10 +2,13 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use rdesk_core::config::{AppConfig, QualityPreset};
-use rdesk_core::protocol::{InputEvent, MonitorInfo, SessionMessage, SessionPermissions, VideoFramePacket};
+use rdesk_core::protocol::{
+    ClipboardPayload, InputEvent, MonitorInfo, SessionMessage, SessionPermissions, VideoFramePacket,
+};
 use tokio::sync::mpsc;
 
 use crate::capture::{enumerate_monitors, CaptureResult, ScreenCapturer};
+use crate::clipboard::ClipboardSyncHandle;
 use crate::codec::VideoEncoder;
 use crate::input::{trigger_ctrl_alt_del, InputInjector};
 
@@ -19,12 +22,14 @@ pub enum HostWorkerCmd {
         target_fps: u32,
     },
     InjectInput(InputEvent),
+    ApplyRemoteClipboard(ClipboardPayload),
     SendCtrlAltDel,
     Stop,
 }
 
 pub struct HostSessionWorker {
     cmd_tx: std_mpsc::Sender<HostWorkerCmd>,
+    clipboard: Option<ClipboardSyncHandle>,
 }
 
 impl HostSessionWorker {
@@ -33,6 +38,14 @@ impl HostSessionWorker {
         permissions: SessionPermissions,
         outbound_tx: mpsc::Sender<SessionMessage>,
     ) -> Self {
+        let clipboard = if permissions.allow_clipboard {
+            let cb_out = outbound_tx.clone();
+            Some(ClipboardSyncHandle::start(move |payload| {
+                let _ = cb_out.try_send(SessionMessage::Clipboard(payload));
+            }))
+        } else {
+            None
+        };
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<HostWorkerCmd>();
         let (input_tx, input_rx) = std_mpsc::channel::<HostWorkerCmd>();
         let tx_clone = cmd_tx.clone();
@@ -48,6 +61,7 @@ impl HostSessionWorker {
                                 injector.inject(&ev, &monitors);
                             }
                         }
+                        HostWorkerCmd::ApplyRemoteClipboard(_) => {}
                         HostWorkerCmd::SendCtrlAltDel => {
                             if permissions.allow_input {
                                 if let Err(e) = trigger_ctrl_alt_del() {
@@ -71,6 +85,7 @@ impl HostSessionWorker {
         let _ = tx_clone;
         let (bridge_tx, bridge_rx) = std_mpsc::channel::<HostWorkerCmd>();
         let stream_tx = cmd_tx.clone();
+        let clipboard_apply = clipboard.clone();
         std::thread::Builder::new()
             .name("rdesk-host-cmd-router".into())
             .spawn(move || {
@@ -78,6 +93,13 @@ impl HostSessionWorker {
                     match cmd {
                         HostWorkerCmd::InjectInput(_) | HostWorkerCmd::SendCtrlAltDel => {
                             let _ = input_tx.send(cmd);
+                        }
+                        HostWorkerCmd::ApplyRemoteClipboard(payload) => {
+                            if permissions.allow_clipboard {
+                                if let Some(cb) = &clipboard_apply {
+                                    cb.apply_remote(&payload);
+                                }
+                            }
                         }
                         HostWorkerCmd::SelectMonitor(idx) => {
                             let _ = input_tx.send(HostWorkerCmd::SelectMonitor(idx));
@@ -102,7 +124,10 @@ impl HostSessionWorker {
                 run_capture_encode_loop(cfg, outbound_tx, cmd_rx);
             })
             .expect("spawn capture thread");
-        Self { cmd_tx: bridge_tx }
+        Self {
+            cmd_tx: bridge_tx,
+            clipboard,
+        }
     }
 
     pub fn send(&self, cmd: HostWorkerCmd) {
@@ -112,6 +137,9 @@ impl HostSessionWorker {
 
 impl Drop for HostSessionWorker {
     fn drop(&mut self) {
+        if let Some(cb) = &self.clipboard {
+            cb.stop();
+        }
         let _ = self.cmd_tx.send(HostWorkerCmd::Stop);
     }
 }
@@ -193,7 +221,9 @@ fn run_capture_encode_loop(
                         enc.update_rate(cur_fps, cur_kbps);
                     }
                 }
-                HostWorkerCmd::InjectInput(_) | HostWorkerCmd::SendCtrlAltDel => {}
+                HostWorkerCmd::InjectInput(_)
+                | HostWorkerCmd::ApplyRemoteClipboard(_)
+                | HostWorkerCmd::SendCtrlAltDel => {}
             }
         }
 

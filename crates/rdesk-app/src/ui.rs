@@ -7,12 +7,16 @@ use eframe::egui;
 use rdesk_core::config::{save_config, AppConfig, QualityPreset};
 use rdesk_core::crypto::{generate_otp, hash_password, IdentityKeys, VerifiedPeerInfo};
 use rdesk_core::protocol::{
-    AuthMode, InputEvent, MonitorInfo, MouseButtonKind, PeerId, SessionMessage, SessionPermissions,
-    VideoFramePacket,
+    AuthMode, ChatMessage, FileEntry, FileMessage, InputEvent, MonitorInfo, MouseButtonKind,
+    PeerId, SessionMessage, SessionPermissions, TransferDirection, VideoFramePacket,
 };
 use tokio::sync::mpsc;
 
+use crate::clipboard::ClipboardSyncHandle;
 use crate::codec::{DecodedRgbaFrame, VideoDecoder};
+use crate::files::{
+    default_download_dir, list_directory, parent_directory, sanitize_filename, TransferState,
+};
 use crate::input::{egui_key_to_vk, filter_printable_text, is_non_text_key};
 use crate::net::{
     ActiveHostSessionInfo, ConsentDecision, HostEvent, NetworkEngineHandle, PendingConsentRequest,
@@ -93,6 +97,23 @@ pub struct ViewerSessionState {
     prev_alt: bool,
     prev_shift: bool,
     sticky_win: bool,
+
+    // M4 clipboard, file manager, and chat
+    clipboard: Option<ClipboardSyncHandle>,
+    show_file_manager: bool,
+    local_dir: String,
+    local_entries: Vec<FileEntry>,
+    local_selected: Option<usize>,
+    remote_dir: String,
+    remote_entries: Vec<FileEntry>,
+    remote_selected: Option<usize>,
+    remote_dir_error: Option<String>,
+    next_list_req_id: u64,
+    show_chat: bool,
+    chat_messages: Vec<ChatMessage>,
+    chat_draft: String,
+    chat_unread: usize,
+    next_chat_id: u64,
 }
 
 pub struct RdeskApp {
@@ -130,6 +151,11 @@ pub struct RdeskApp {
     pending_consents: Vec<PendingConsentRequest>,
     consent_permissions: HashMap<u64, SessionPermissions>,
     active_host_sessions: Vec<ActiveHostSessionInfo>,
+    host_chats: HashMap<u64, Vec<ChatMessage>>,
+    host_chat_drafts: HashMap<u64, String>,
+    host_chat_unread: HashMap<u64, usize>,
+    open_host_chat: Option<u64>,
+    host_next_chat_id: u64,
 
     // Viewer session state
     viewer_session: Option<ViewerSessionState>,
@@ -172,6 +198,11 @@ impl RdeskApp {
             pending_consents: Vec::new(),
             consent_permissions: HashMap::new(),
             active_host_sessions: Vec::new(),
+            host_chats: HashMap::new(),
+            host_chat_drafts: HashMap::new(),
+            host_chat_unread: HashMap::new(),
+            open_host_chat: None,
+            host_next_chat_id: 1,
             viewer_session: None,
         }
     }
@@ -202,8 +233,21 @@ impl RdeskApp {
                     self.pending_consents
                         .retain(|r| r.session_id != session_id);
                     self.consent_permissions.remove(&session_id);
+                    self.host_chats.remove(&session_id);
+                    self.host_chat_drafts.remove(&session_id);
+                    self.host_chat_unread.remove(&session_id);
+                    if self.open_host_chat == Some(session_id) {
+                        self.open_host_chat = None;
+                    }
                 }
-                HostEvent::SessionMessage { .. } => {}
+                HostEvent::SessionMessage { session_id, msg } => {
+                    if let SessionMessage::Chat(c) = msg {
+                        self.host_chats.entry(session_id).or_default().push(c);
+                        if self.open_host_chat != Some(session_id) {
+                            *self.host_chat_unread.entry(session_id).or_insert(0) += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -211,6 +255,8 @@ impl RdeskApp {
             match ev {
                 ViewerEvent::Connecting { target_id, stage } => {
                     self.connect_error = None;
+                    let init_local_dir = default_download_dir().to_string_lossy().to_string();
+                    let (ldir, lentries, _) = list_directory(Some(&init_local_dir));
                     self.viewer_session = Some(ViewerSessionState {
                         session_id: None,
                         target_id,
@@ -244,6 +290,21 @@ impl RdeskApp {
                         prev_alt: false,
                         prev_shift: false,
                         sticky_win: false,
+                        clipboard: None,
+                        show_file_manager: false,
+                        local_dir: ldir,
+                        local_entries: lentries,
+                        local_selected: None,
+                        remote_dir: String::new(),
+                        remote_entries: Vec::new(),
+                        remote_selected: None,
+                        remote_dir_error: None,
+                        next_list_req_id: 1,
+                        show_chat: false,
+                        chat_messages: Vec::new(),
+                        chat_draft: String::new(),
+                        chat_unread: 0,
+                        next_chat_id: 1,
                     });
                 }
                 ViewerEvent::WaitingHostConsent {
@@ -294,9 +355,27 @@ impl RdeskApp {
                         vs.last_top_hover = Instant::now();
                         vs.stats_window_start = Instant::now();
                         vs.video_pipe = Some(ViewerVideoPipe::spawn(ctx.clone()));
+                        if permissions.allow_clipboard {
+                            let net_cb = self.net.clone();
+                            vs.clipboard = Some(ClipboardSyncHandle::start(move |payload| {
+                                net_cb.send_viewer_message(
+                                    session_id,
+                                    SessionMessage::Clipboard(payload),
+                                );
+                            }));
+                        }
                     }
                     self.net
                         .send_viewer_message(session_id, SessionMessage::RequestKeyframe);
+                    if permissions.allow_file_transfer {
+                        self.net.send_viewer_message(
+                            session_id,
+                            SessionMessage::File(FileMessage::ListDirRequest {
+                                req_id: 1,
+                                path: None,
+                            }),
+                        );
+                    }
                 }
                 ViewerEvent::Message { session_id, msg } => {
                     if let Some(vs) = &mut self.viewer_session {
@@ -310,6 +389,30 @@ impl RdeskApp {
                                     vs.rx_bytes_accum += pkt.data.len() as u64;
                                     if let Some(pipe) = &vs.video_pipe {
                                         let _ = pipe.pkt_tx.send(pkt);
+                                    }
+                                }
+                                SessionMessage::Clipboard(payload) => {
+                                    if vs.permissions.allow_clipboard {
+                                        if let Some(cb) = &vs.clipboard {
+                                            cb.apply_remote(&payload);
+                                        }
+                                    }
+                                }
+                                SessionMessage::File(FileMessage::ListDirResponse {
+                                    current_path,
+                                    entries,
+                                    error,
+                                    ..
+                                }) => {
+                                    vs.remote_dir = current_path;
+                                    vs.remote_entries = entries;
+                                    vs.remote_selected = None;
+                                    vs.remote_dir_error = error;
+                                }
+                                SessionMessage::Chat(c) => {
+                                    vs.chat_messages.push(c);
+                                    if !vs.show_chat {
+                                        vs.chat_unread += 1;
                                     }
                                 }
                                 _ => {}
@@ -431,9 +534,79 @@ impl RdeskApp {
                         if ui.add(btn).clicked() {
                             self.net.disconnect_all_host_sessions();
                         }
+                        if let Some(first) = self.active_host_sessions.first() {
+                            let unread = self.host_chat_unread.get(&first.session_id).copied().unwrap_or(0);
+                            let chat_lbl = if unread > 0 {
+                                format!("Chat ({unread})")
+                            } else {
+                                "Chat".into()
+                            };
+                            if ui.button(chat_lbl).clicked() {
+                                if self.open_host_chat == Some(first.session_id) {
+                                    self.open_host_chat = None;
+                                } else {
+                                    self.open_host_chat = Some(first.session_id);
+                                    self.host_chat_unread.insert(first.session_id, 0);
+                                }
+                            }
+                        }
                     });
                 });
             });
+    }
+
+    fn render_host_chat_window(&mut self, ctx: &egui::Context) {
+        let Some(sid) = self.open_host_chat else {
+            return;
+        };
+        let mut open = true;
+        let mut send_text: Option<String> = None;
+        egui::Window::new("Host Session Chat")
+            .open(&mut open)
+            .default_width(340.0)
+            .default_height(320.0)
+            .show(ctx, |ui| {
+                let msgs = self.host_chats.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for m in msgs {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!("{}:", m.sender_name));
+                                ui.label(&m.text);
+                            });
+                        }
+                    });
+                ui.separator();
+                let draft = self.host_chat_drafts.entry(sid).or_default();
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(draft)
+                            .hint_text("Type a message...")
+                            .desired_width(230.0),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Send").clicked() || enter) && !draft.trim().is_empty() {
+                        send_text = Some(draft.trim().to_string());
+                        draft.clear();
+                    }
+                });
+            });
+        if let Some(txt) = send_text {
+            let chat = ChatMessage {
+                id: self.host_next_chat_id,
+                sender_name: self.config.device_name.clone(),
+                text: txt,
+                timestamp_ms: chrono::Utc::now().timestamp_millis() as u64,
+            };
+            self.host_next_chat_id += 1;
+            self.host_chats.entry(sid).or_default().push(chat.clone());
+            self.net.send_host_message(sid, SessionMessage::Chat(chat));
+        }
+        if !open {
+            self.open_host_chat = None;
+        }
     }
 
     fn render_consent_modals(&mut self, ctx: &egui::Context) {
@@ -1014,6 +1187,19 @@ impl RdeskApp {
                             }
                         }
                         ui.checkbox(&mut vs.toolbar_pinned, "Pin");
+                        if vs.connected && vs.permissions.allow_file_transfer {
+                            ui.toggle_value(&mut vs.show_file_manager, "Files");
+                        }
+                        if vs.connected {
+                            let chat_lbl = if vs.chat_unread > 0 {
+                                format!("Chat ({})", vs.chat_unread)
+                            } else {
+                                "Chat".into()
+                            };
+                            if ui.toggle_value(&mut vs.show_chat, chat_lbl).clicked() && vs.show_chat {
+                                vs.chat_unread = 0;
+                            }
+                        }
 
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1383,7 +1569,401 @@ impl RdeskApp {
                         egui::Color32::from_rgba_unmultiplied(180, 195, 220, 90),
                     );
                 }
+
+                // Drag-and-drop hover overlay
+                let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                if hovering_files && vs.connected && vs.permissions.allow_file_transfer {
+                    let r = ui.max_rect();
+                    ui.painter().rect_filled(
+                        r,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(20, 60, 110, 140),
+                    );
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop files here to upload to remote PC",
+                        egui::FontId::proportional(22.0),
+                        egui::Color32::WHITE,
+                    );
+                }
             });
+
+        // Handle dropped files anywhere on active session window
+        if vs.connected && vs.permissions.allow_file_transfer {
+            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            if !dropped.is_empty() {
+                if let Some(sid) = vs.session_id {
+                    for df in dropped {
+                        if let Some(local_path) = df.path {
+                            if local_path.is_file() {
+                                let name = local_path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "file.bin".into());
+                                let remote_target = if vs.remote_dir.is_empty() {
+                                    sanitize_filename(&name)
+                                } else {
+                                    PathBuf::from(&vs.remote_dir)
+                                        .join(sanitize_filename(&name))
+                                        .to_string_lossy()
+                                        .to_string()
+                                };
+                                self.net
+                                    .upload_viewer_file(sid, local_path, remote_target);
+                                vs.show_file_manager = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Two-pane File Manager window
+        if vs.show_file_manager && vs.connected {
+            let mut open = true;
+            let sid_opt = vs.session_id;
+            let net = self.net.clone();
+            egui::Window::new("File Transfer")
+                .open(&mut open)
+                .default_width(740.0)
+                .default_height(480.0)
+                .show(ctx, |ui| {
+                    ui.columns(2, |cols| {
+                        // Left Pane: Local
+                        cols[0].group(|ui| {
+                            ui.strong("Local PC");
+                            ui.horizontal(|ui| {
+                                if ui.button("Drives").clicked() {
+                                    let (d, e, _) = list_directory(None);
+                                    vs.local_dir = d;
+                                    vs.local_entries = e;
+                                    vs.local_selected = None;
+                                }
+                                if ui.button("Downloads").clicked() {
+                                    let dl = default_download_dir().to_string_lossy().to_string();
+                                    let (d, e, _) = list_directory(Some(&dl));
+                                    vs.local_dir = d;
+                                    vs.local_entries = e;
+                                    vs.local_selected = None;
+                                }
+                                if ui.button("Up").clicked() {
+                                    if let Some(p) = parent_directory(&vs.local_dir) {
+                                        let (d, e, _) = list_directory(Some(&p));
+                                        vs.local_dir = d;
+                                        vs.local_entries = e;
+                                        vs.local_selected = None;
+                                    }
+                                }
+                                if ui.button("Refresh").clicked() {
+                                    let (d, e, _) = list_directory(Some(&vs.local_dir));
+                                    vs.local_dir = d;
+                                    vs.local_entries = e;
+                                }
+                            });
+                            ui.monospace(if vs.local_dir.is_empty() {
+                                "Computer / Drives"
+                            } else {
+                                &vs.local_dir
+                            });
+                            let mut open_dir: Option<String> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("local_files_scroll")
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for (idx, ent) in vs.local_entries.iter().enumerate() {
+                                        let prefix = if ent.is_dir { "[DIR]" } else { "     " };
+                                        let size_str = if ent.is_dir {
+                                            String::new()
+                                        } else {
+                                            format_size(ent.size)
+                                        };
+                                        let lbl = format!("{prefix} {}  {size_str}", ent.name);
+                                        let sel = vs.local_selected == Some(idx);
+                                        let resp = ui.selectable_label(sel, lbl);
+                                        if resp.clicked() {
+                                            vs.local_selected = Some(idx);
+                                        }
+                                        if resp.double_clicked() && ent.is_dir {
+                                            open_dir = Some(ent.full_path.clone());
+                                        }
+                                    }
+                                });
+                            if let Some(d_path) = open_dir {
+                                let (d, e, _) = list_directory(Some(&d_path));
+                                vs.local_dir = d;
+                                vs.local_entries = e;
+                                vs.local_selected = None;
+                            }
+                            let can_upload = vs
+                                .local_selected
+                                .and_then(|i| vs.local_entries.get(i))
+                                .map(|e| !e.is_dir)
+                                .unwrap_or(false);
+                            if ui
+                                .add_enabled(can_upload, egui::Button::new("Upload ->"))
+                                .clicked()
+                            {
+                                if let (Some(sid), Some(idx)) = (sid_opt, vs.local_selected) {
+                                    if let Some(ent) = vs.local_entries.get(idx) {
+                                        let remote_target = if vs.remote_dir.is_empty() {
+                                            sanitize_filename(&ent.name)
+                                        } else {
+                                            PathBuf::from(&vs.remote_dir)
+                                                .join(sanitize_filename(&ent.name))
+                                                .to_string_lossy()
+                                                .to_string()
+                                        };
+                                        net.upload_viewer_file(
+                                            sid,
+                                            PathBuf::from(&ent.full_path),
+                                            remote_target,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+
+                        // Right Pane: Remote
+                        cols[1].group(|ui| {
+                            ui.strong("Remote PC");
+                            ui.horizontal(|ui| {
+                                if ui.button("Drives").clicked() {
+                                    if let Some(sid) = sid_opt {
+                                        let rid = vs.next_list_req_id;
+                                        vs.next_list_req_id += 1;
+                                        net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::File(FileMessage::ListDirRequest {
+                                                req_id: rid,
+                                                path: None,
+                                            }),
+                                        );
+                                    }
+                                }
+                                if ui.button("Up").clicked() {
+                                    if let (Some(sid), Some(p)) =
+                                        (sid_opt, parent_directory(&vs.remote_dir))
+                                    {
+                                        let rid = vs.next_list_req_id;
+                                        vs.next_list_req_id += 1;
+                                        let path_opt = if p.is_empty() { None } else { Some(p) };
+                                        net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::File(FileMessage::ListDirRequest {
+                                                req_id: rid,
+                                                path: path_opt,
+                                            }),
+                                        );
+                                    }
+                                }
+                                if ui.button("Refresh").clicked() {
+                                    if let Some(sid) = sid_opt {
+                                        let rid = vs.next_list_req_id;
+                                        vs.next_list_req_id += 1;
+                                        let path_opt = if vs.remote_dir.is_empty() {
+                                            None
+                                        } else {
+                                            Some(vs.remote_dir.clone())
+                                        };
+                                        net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::File(FileMessage::ListDirRequest {
+                                                req_id: rid,
+                                                path: path_opt,
+                                            }),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.monospace(if vs.remote_dir.is_empty() {
+                                "Remote / Drives"
+                            } else {
+                                &vs.remote_dir
+                            });
+                            if let Some(err) = &vs.remote_dir_error {
+                                ui.colored_label(egui::Color32::from_rgb(235, 100, 100), err);
+                            }
+                            let mut open_rdir: Option<String> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("remote_files_scroll")
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for (idx, ent) in vs.remote_entries.iter().enumerate() {
+                                        let prefix = if ent.is_dir { "[DIR]" } else { "     " };
+                                        let size_str = if ent.is_dir {
+                                            String::new()
+                                        } else {
+                                            format_size(ent.size)
+                                        };
+                                        let lbl = format!("{prefix} {}  {size_str}", ent.name);
+                                        let sel = vs.remote_selected == Some(idx);
+                                        let resp = ui.selectable_label(sel, lbl);
+                                        if resp.clicked() {
+                                            vs.remote_selected = Some(idx);
+                                        }
+                                        if resp.double_clicked() && ent.is_dir {
+                                            open_rdir = Some(ent.full_path.clone());
+                                        }
+                                    }
+                                });
+                            if let Some(rpath) = open_rdir {
+                                if let Some(sid) = sid_opt {
+                                    let rid = vs.next_list_req_id;
+                                    vs.next_list_req_id += 1;
+                                    net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::File(FileMessage::ListDirRequest {
+                                            req_id: rid,
+                                            path: Some(rpath),
+                                        }),
+                                    );
+                                }
+                            }
+                            let can_download = vs
+                                .remote_selected
+                                .and_then(|i| vs.remote_entries.get(i))
+                                .map(|e| !e.is_dir)
+                                .unwrap_or(false);
+                            if ui
+                                .add_enabled(can_download, egui::Button::new("<- Download"))
+                                .clicked()
+                            {
+                                if let (Some(sid), Some(idx)) = (sid_opt, vs.remote_selected) {
+                                    if let Some(ent) = vs.remote_entries.get(idx) {
+                                        let local_dir = if vs.local_dir.is_empty() {
+                                            default_download_dir()
+                                        } else {
+                                            PathBuf::from(&vs.local_dir)
+                                        };
+                                        let local_target = local_dir
+                                            .join(sanitize_filename(&ent.name))
+                                            .to_string_lossy()
+                                            .to_string();
+                                        net.download_viewer_file(
+                                            sid,
+                                            ent.full_path.clone(),
+                                            local_target,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    ui.separator();
+                    ui.strong("Transfers");
+                    let transfers = net.viewer_files().statuses_snapshot();
+                    if transfers.is_empty() {
+                        ui.weak("No transfers yet. Tip: you can also drag & drop files onto the remote screen.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("transfers_scroll")
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                for tr in transfers {
+                                    ui.horizontal(|ui| {
+                                        let dir_lbl = match tr.direction {
+                                            TransferDirection::ViewerToHost => "↑",
+                                            TransferDirection::HostToViewer => "↓",
+                                        };
+                                        ui.label(format!("{dir_lbl} {}", tr.file_name));
+                                        ui.add(
+                                            egui::ProgressBar::new(tr.progress_fraction())
+                                                .desired_width(180.0)
+                                                .show_percentage(),
+                                        );
+                                        let state_txt = match &tr.state {
+                                            TransferState::Hashing => "Hashing...".into(),
+                                            TransferState::Active => {
+                                                let res = if tr.resumed_from > 0 {
+                                                    format!(" (resumed from {})", format_size(tr.resumed_from))
+                                                } else {
+                                                    String::new()
+                                                };
+                                                format!("{}/s{res}", format_size(tr.speed_bps))
+                                            }
+                                            TransferState::Completed => "Completed".into(),
+                                            TransferState::Cancelled(r) => format!("Cancelled: {r}"),
+                                            TransferState::Failed(r) => format!("Failed: {r}"),
+                                        };
+                                        ui.label(state_txt);
+                                        if matches!(
+                                            tr.state,
+                                            TransferState::Active | TransferState::Hashing
+                                        ) {
+                                            if let Some(sid) = sid_opt {
+                                                if ui.button("Cancel").clicked() {
+                                                    net.cancel_viewer_transfer(sid, tr.transfer_id);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                });
+            if !open {
+                vs.show_file_manager = false;
+            }
+        }
+
+        // In-session Chat window
+        if vs.show_chat && vs.connected {
+            let mut open = true;
+            let mut send_txt: Option<String> = None;
+            egui::Window::new("Session Chat")
+                .open(&mut open)
+                .default_width(340.0)
+                .default_height(320.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("viewer_chat_scroll")
+                        .max_height(220.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for m in &vs.chat_messages {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(format!("{}:", m.sender_name));
+                                    ui.label(&m.text);
+                                });
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut vs.chat_draft)
+                                .hint_text("Type a message...")
+                                .desired_width(230.0),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("Send").clicked() || enter)
+                            && !vs.chat_draft.trim().is_empty()
+                        {
+                            send_txt = Some(vs.chat_draft.trim().to_string());
+                            vs.chat_draft.clear();
+                        }
+                    });
+                });
+            if let Some(txt) = send_txt {
+                if let Some(sid) = vs.session_id {
+                    let msg = ChatMessage {
+                        id: vs.next_chat_id,
+                        sender_name: self.config.device_name.clone(),
+                        text: txt,
+                        timestamp_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    };
+                    vs.next_chat_id += 1;
+                    vs.chat_messages.push(msg.clone());
+                    self.net
+                        .send_viewer_message(sid, SessionMessage::Chat(msg));
+                }
+            }
+            if !open {
+                vs.show_chat = false;
+            }
+        }
 
         if disconnect_clicked {
             if let Some(sid) = vs.session_id {
@@ -1398,6 +1978,7 @@ impl eframe::App for RdeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
         self.render_active_host_banner(ctx);
+        self.render_host_chat_window(ctx);
         self.render_consent_modals(ctx);
         self.render_settings_window(ctx);
 
@@ -1407,5 +1988,21 @@ impl eframe::App for RdeskApp {
         } else {
             self.render_main_screen(ctx);
         }
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }

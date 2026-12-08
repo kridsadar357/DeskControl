@@ -123,6 +123,7 @@ pub struct RawLink {
 #[derive(Clone)]
 pub struct NetworkEngineHandle {
     cmd_tx: mpsc::Sender<NetCommand>,
+    viewer_files: crate::files::FileTransferManager,
 }
 
 enum NetCommand {
@@ -138,6 +139,20 @@ enum NetCommand {
     SendViewerMessage {
         session_id: u64,
         msg: SessionMessage,
+    },
+    UploadViewerFile {
+        session_id: u64,
+        local_path: std::path::PathBuf,
+        remote_target_path: String,
+    },
+    DownloadViewerFile {
+        session_id: u64,
+        remote_path: String,
+        local_target_path: String,
+    },
+    CancelViewerTransfer {
+        session_id: u64,
+        transfer_id: u64,
     },
     DisconnectViewer {
         session_id: u64,
@@ -185,6 +200,39 @@ impl NetworkEngineHandle {
             .cmd_tx
             .try_send(NetCommand::SendViewerMessage { session_id, msg });
     }
+    pub fn viewer_files(&self) -> &crate::files::FileTransferManager {
+        &self.viewer_files
+    }
+    pub fn upload_viewer_file(
+        &self,
+        session_id: u64,
+        local_path: std::path::PathBuf,
+        remote_target_path: String,
+    ) {
+        let _ = self.cmd_tx.try_send(NetCommand::UploadViewerFile {
+            session_id,
+            local_path,
+            remote_target_path,
+        });
+    }
+    pub fn download_viewer_file(
+        &self,
+        session_id: u64,
+        remote_path: String,
+        local_target_path: String,
+    ) {
+        let _ = self.cmd_tx.try_send(NetCommand::DownloadViewerFile {
+            session_id,
+            remote_path,
+            local_target_path,
+        });
+    }
+    pub fn cancel_viewer_transfer(&self, session_id: u64, transfer_id: u64) {
+        let _ = self.cmd_tx.try_send(NetCommand::CancelViewerTransfer {
+            session_id,
+            transfer_id,
+        });
+    }
     pub fn disconnect_viewer(&self, session_id: u64) {
         let _ = self
             .cmd_tx
@@ -223,6 +271,7 @@ struct SharedState {
     pending_consents: RwLock<HashMap<u64, oneshot::Sender<ConsentDecision>>>,
     active_host_sessions: RwLock<HashMap<u64, ActiveSessionControl>>,
     active_viewer_sessions: RwLock<HashMap<u64, mpsc::Sender<SessionMessage>>>,
+    viewer_files: crate::files::FileTransferManager,
     tcp_port: RwLock<u16>,
     udp_port: RwLock<u16>,
     udp_socket: RwLock<Option<Arc<UdpSocket>>>,
@@ -249,6 +298,7 @@ pub fn spawn_network_engine(
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
 ) -> NetworkEngineHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(256);
+    let viewer_files = crate::files::FileTransferManager::new();
 
     let shared = Arc::new(SharedState {
         identity,
@@ -263,6 +313,7 @@ pub fn spawn_network_engine(
         pending_consents: RwLock::new(HashMap::new()),
         active_host_sessions: RwLock::new(HashMap::new()),
         active_viewer_sessions: RwLock::new(HashMap::new()),
+        viewer_files: viewer_files.clone(),
         tcp_port: RwLock::new(0),
         udp_port: RwLock::new(0),
         udp_socket: RwLock::new(None),
@@ -400,6 +451,54 @@ pub fn spawn_network_engine(
                         let _ = tx.try_send(msg);
                     }
                 }
+                NetCommand::UploadViewerFile {
+                    session_id,
+                    local_path,
+                    remote_target_path,
+                } => {
+                    let tx = shared
+                        .active_viewer_sessions
+                        .read()
+                        .await
+                        .get(&session_id)
+                        .cloned();
+                    if let Some(tx) = tx {
+                        shared
+                            .viewer_files
+                            .spawn_upload(local_path, remote_target_path, tx);
+                    }
+                }
+                NetCommand::DownloadViewerFile {
+                    session_id,
+                    remote_path,
+                    local_target_path,
+                } => {
+                    let tx = shared
+                        .active_viewer_sessions
+                        .read()
+                        .await
+                        .get(&session_id)
+                        .cloned();
+                    if let Some(tx) = tx {
+                        shared
+                            .viewer_files
+                            .request_download(remote_path, local_target_path, &tx);
+                    }
+                }
+                NetCommand::CancelViewerTransfer {
+                    session_id,
+                    transfer_id,
+                } => {
+                    let tx = shared
+                        .active_viewer_sessions
+                        .read()
+                        .await
+                        .get(&session_id)
+                        .cloned();
+                    if let Some(tx) = tx {
+                        shared.viewer_files.cancel_transfer(transfer_id, &tx);
+                    }
+                }
                 NetCommand::DisconnectViewer { session_id } => {
                     let tx = shared
                         .active_viewer_sessions
@@ -462,7 +561,10 @@ pub fn spawn_network_engine(
         }
     });
 
-    NetworkEngineHandle { cmd_tx }
+    NetworkEngineHandle {
+        cmd_tx,
+        viewer_files,
+    }
 }
 
 async fn current_candidates(shared: &SharedState) -> DirectCandidates {
@@ -1261,6 +1363,7 @@ async fn run_viewer_connect(
 
     // Receive loop
     let mut connected_emitted = false;
+    let mut viewer_perms = SessionPermissions::default();
     let mut disconnect_reason = "Session closed".to_string();
     while let Some(pkt) = link.rx.recv().await {
         match dec.decrypt_packet(&pkt) {
@@ -1281,6 +1384,7 @@ async fn run_viewer_connect(
                     }
                     AuthStatus::Accepted => {
                         connected_emitted = true;
+                        viewer_perms = permissions;
                         emit(ViewerEvent::Connected {
                             session_id,
                             peer: peer_info.clone(),
@@ -1309,6 +1413,23 @@ async fn run_viewer_connect(
                 Ok(SessionMessage::Disconnect { reason }) => {
                     disconnect_reason = reason;
                     break;
+                }
+                Ok(SessionMessage::File(fm)) => {
+                    if connected_emitted {
+                        if matches!(fm, rdesk_core::protocol::FileMessage::ListDirResponse { .. }) {
+                            emit(ViewerEvent::Message {
+                                session_id,
+                                msg: SessionMessage::File(fm),
+                            });
+                        } else {
+                            shared.viewer_files.handle_message(
+                                fm,
+                                viewer_perms.allow_file_transfer,
+                                out_msg_tx.clone(),
+                            );
+                            repaint();
+                        }
+                    }
                 }
                 Ok(other) => {
                     if connected_emitted {
@@ -1733,6 +1854,7 @@ async fn run_host_incoming_session(
         granted_permissions,
         out_msg_tx.clone(),
     );
+    let host_files = crate::files::FileTransferManager::new();
 
     shared.active_host_sessions.write().await.insert(
         session_id,
@@ -1807,6 +1929,16 @@ async fn run_host_incoming_session(
                         }
                         Ok(SessionMessage::SendCtrlAltDel) => {
                             worker.send(crate::host_session::HostWorkerCmd::SendCtrlAltDel);
+                        }
+                        Ok(SessionMessage::Clipboard(cb)) => {
+                            worker.send(crate::host_session::HostWorkerCmd::ApplyRemoteClipboard(cb));
+                        }
+                        Ok(SessionMessage::File(fm)) => {
+                            host_files.handle_message(
+                                fm,
+                                granted_permissions.allow_file_transfer,
+                                out_msg_tx.clone(),
+                            );
                         }
                         Ok(SessionMessage::Disconnect { reason }) => {
                             end_reason = reason;
