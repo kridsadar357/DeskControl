@@ -100,6 +100,21 @@ impl RelayServer {
                 .split('?')
                 .next()
                 .unwrap_or("/");
+            if let Some(fname) = req_path.strip_prefix("/downloads/") {
+                if !fname.is_empty() && !fname.contains('/') && !fname.contains('\\') && !fname.contains("..") {
+                    let fpath = std::path::Path::new("/app/downloads").join(fname);
+                    if let Ok(bytes) = tokio::fs::read(&fpath).await {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).await?;
+                        stream.write_all(&bytes).await?;
+                        stream.shutdown().await?;
+                        return Ok(());
+                    }
+                }
+            }
             if let Some((ctype, body)) = serve_pwa_asset(req_path) {
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
@@ -527,6 +542,10 @@ fn serve_pwa_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/" | "/index.html" => Some((
             "text/html; charset=utf-8",
             include_bytes!("../../../pwa/index.html"),
+        )),
+        "/download" | "/download.html" | "/guide" => Some((
+            "text/html; charset=utf-8",
+            include_bytes!("../../../pwa/download.html"),
         )),
         "/styles.css" => Some((
             "text/css; charset=utf-8",

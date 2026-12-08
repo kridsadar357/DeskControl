@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <title>DeskControl — ดาวน์โหลดและคู่มือการใช้งาน</title>
+  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+  <style>
+    .guide-grid { display: flex; flex-direction: column; gap: 14px; }
+    .step-list { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; line-height: 1.55; color: #cbd5e1; }
+    .step-list strong { color: #f8fafc; }
+    .gesture-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 10px; }
+    .gesture-item { background: rgba(9, 13, 21, 0.85); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+    .gesture-item b { display: block; color: #93c5fd; margin-bottom: 3px; }
+    .dl-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    .btn-link { text-decoration: none; text-align: center; display: inline-flex; align-items: center; justify-content: center; }
+    .nav-back { font-size: 13px; color: #93c5fd; text-decoration: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main class="home-view">
+    <header class="home-header">
+      <div class="brand">
+        <img src="/icon-192.png" alt="DeskControl" class="brand-logo" />
+        <div>
+          <div class="brand-title-row">
+            <h1>DeskControl</h1>
+            <span class="badge-tag">Download &amp; Guide</span>
+          </div>
+          <p class="subtitle">รีโมตเดสก์ท็อปเข้ารหัส End-to-End (Windows &amp; Mobile PWA)</p>
+        </div>
+      </div>
+      <a href="/" class="btn-ghost-sm btn-link">เปิดหน้า Connect</a>
+    </header>
+
+    <div class="guide-grid">
+      <!-- Windows App Download -->
+      <section class="card">
+        <div class="card-head-row">
+          <span class="card-label">1. ดาวน์โหลดแอปสำหรับ WINDOWS (PC / SERVER)</span>
+          <span class="device-chip">v0.1.0 · x64</span>
+        </div>
+        <p class="muted" style="margin:0;">
+          ใช้สำหรับติดตั้งบนเครื่อง Windows ที่ต้องการแชร์หน้าจอ (Host) หรือใช้รีโมตไปยังเครื่องอื่น (Viewer)
+        </p>
+        <div class="dl-actions">
+          <a href="/downloads/DeskControl-v0.1.0-win64.zip" class="btn-primary btn-link" download>
+            ดาวน์โหลด DeskControl-v0.1.0-win64.zip
+          </a>
+        </div>
+        <ol class="step-list">
+          <li>แตกไฟล์ <strong>DeskControl-v0.1.0-win64.zip</strong> แล้วเปิด <strong>rdesk.exe</strong></li>
+          <li><strong>ถ้าต้องการเข้าเครื่องได้ตลอด (แม้หน้าจอ Lock / ยังไม่ Login)</strong>: คลิกขวา <strong>install-service.bat</strong> → Run as administrator (หรือกดใน Settings → แท็บ Service)</li>
+          <li><strong>ตั้งรหัสผ่านถาวรสำหรับมือถือ</strong>: เปิด Settings → แท็บ <strong>Security</strong> → ติ๊ก <em>Enable unattended access</em> → ตั้งรหัสผ่าน → กด <strong>Save Settings</strong> → ไปแท็บ <strong>Service</strong> แล้วกด <strong>Install / Sync Service (Admin)</strong></li>
+        </ol>
+      </section>
+
+      <!-- Install PWA on Mobile -->
+      <section class="card">
+        <div class="card-head-row">
+          <span class="card-label">2. ติดตั้ง DESKCONTROL MOBILE PWA (IPHONE / ANDROID)</span>
+          <span class="device-chip">iOS 16.4+ / Android</span>
+        </div>
+        <ol class="step-list">
+          <li>เปิดลิงก์นี้บนมือถือ: <strong>https://rdesk-relay.riki-api.online/</strong></li>
+          <li><strong>iPhone (Safari)</strong>: แตะปุ่มแชร์ <strong>Share (↑)</strong> ด้านล่าง → เลือก <strong>Add to Home Screen</strong></li>
+          <li><strong>Android (Chrome)</strong>: แตะเมนู <strong>⋮</strong> มุมขวาบน → เลือก <strong>Install app</strong> หรือ <strong>Add to Home screen</strong></li>
+          <li>เปิดแอป DeskControl จากหน้าจอมือถือ → รอสถานะมุมขวาบนเป็นสีเขียว <strong>Ready</strong> → ใส่เลข <strong>ID 9 หลัก</strong> และรหัสผ่าน แล้วกด <strong>Connect</strong></li>
+        </ol>
+      </section>
+
+      <!-- Controls & Features Guide -->
+      <section class="card">
+        <div class="card-head-row">
+          <span class="card-label">3. วิธีควบคุมและปุ่มลัดบนมือถือ</span>
+        </div>
+        <div class="gesture-grid">
+          <div class="gesture-item">
+            <b>เลื่อนเมาส์ &amp; คลิก (Touchpad)</b>
+            ลาก 1 นิ้ว = เลื่อนเมาส์<br />
+            แตะ 1 นิ้ว = คลิกซ้าย<br />
+            แตะ 2 นิ้ว = คลิกขวา
+          </div>
+          <div class="gesture-item">
+            <b>ซูมภาพ &amp; เลื่อนหน้าจอ</b>
+            ถ่าง 2 นิ้ว = ซูมเข้า/ออก (สูงสุด 4x)<br />
+            ลาก 2 นิ้ว (ตอนไม่ซูม) = Scroll<br />
+            กดปุ่ม <strong>1x</strong> เพื่อรีเซ็ตขนาด
+          </div>
+          <div class="gesture-item">
+            <b>คีย์บอร์ด &amp; ปุ่มลัด</b>
+            <strong>⌨</strong> เปิดคีย์บอร์ดพิมพ์ไทย/อังกฤษ<br />
+            <strong>⌘</strong> เปิดแถบปุ่ม Win, Esc, Tab, Ctrl+Alt+Del
+          </div>
+          <div class="gesture-item">
+            <b>ไฟล์, แชท และคุณภาพภาพ</b>
+            <strong>📁</strong> ดาวน์โหลด/อัปโหลดไฟล์ระหว่างมือถือ-คอม<br />
+            <strong>💬</strong> แชทกับหน้าเครื่อง<br />
+            <strong>⋯</strong> ปรับ Quality / สลับ Touchpad-Direct / สลับจอ<br />
+            <strong>▲</strong> ซ่อนบาร์ด้านบนเพื่อดูเต็มจอ
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <footer class="home-footer">
+      <a href="/" class="nav-back">← กลับไปหน้าเชื่อมต่อ DeskControl PWA</a>
+    </footer>
+  </main>
+</body>
+</html>

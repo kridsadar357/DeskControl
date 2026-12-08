@@ -1,4 +1,4 @@
-const CACHE_NAME = 'deskcontrol-pwa-v5';
+const CACHE_NAME = 'deskcontrol-pwa-v6';
 const ASSETS = [
   '/',
   '/styles.css',
@@ -37,7 +37,7 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET' || event.request.url.includes('/ws')) return;
+  if (event.request.method !== 'GET' || event.request.url.includes('/ws') || event.request.url.includes('/downloads/')) return;
   event.respondWith(
     fetch(event.request, { cache: 'no-store' })
       .then((resp) => {

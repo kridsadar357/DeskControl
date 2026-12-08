@@ -9,6 +9,8 @@ services:
     environment:
       - RDESK_RELAY_BIND=0.0.0.0:7480
       - RUST_LOG=info
+    volumes:
+      - ../target/package:/app/downloads:ro
     mem_limit: 128m
     restart: unless-stopped
     logging:
