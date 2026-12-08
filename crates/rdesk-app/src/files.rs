@@ -66,7 +66,8 @@ pub fn default_download_dir() -> PathBuf {
 pub fn list_directory(path: Option<&str>) -> (String, Vec<FileEntry>, Option<String>) {
     let trimmed = path.unwrap_or("").trim();
     if trimmed.is_empty() {
-        let mut entries = Vec::new();
+        #[allow(unused_mut)]
+        let mut entries: Vec<FileEntry> = Vec::new();
         #[cfg(windows)]
         {
             for letter in b'A'..=b'Z' {

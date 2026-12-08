@@ -664,6 +664,8 @@ pub extern "C" fn rdesk_mobile_create(
     callbacks: RdeskMobileCallbacks,
 ) -> *mut RdeskMobileHandle {
     let url = cstr_to_string(relay_url);
+    // wss:// needs a process-wide rustls CryptoProvider; ignore "already installed".
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -89,6 +89,10 @@ impl RelayServer {
         if (head.starts_with("GET /healthz") || head.starts_with("HEAD /healthz"))
             && !head_lower.contains("upgrade: websocket")
         {
+            // Drain the peeked request so closing the socket does not send a TCP RST
+            // (BSD/macOS reset connections closed with unread receive data).
+            let mut sink = vec![0u8; n];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut sink).await;
             let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
             stream.write_all(resp).await?;
             stream.shutdown().await?;

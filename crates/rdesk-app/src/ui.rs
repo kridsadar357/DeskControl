@@ -3525,7 +3525,8 @@ impl RdeskApp {
                                     );
                                 }
                             };
-                            sync_mod(&mut vs.prev_ctrl, mods.ctrl, 0x11);
+                            // On a Mac viewer, Command acts as the remote Ctrl key (⌘C → Ctrl+C).
+                            sync_mod(&mut vs.prev_ctrl, mods.ctrl || mods.mac_cmd, 0x11);
                             sync_mod(&mut vs.prev_alt, mods.alt, 0x12);
                             sync_mod(&mut vs.prev_shift, mods.shift, 0x10);
 
@@ -3677,7 +3678,7 @@ impl RdeskApp {
                                     } => {
                                         if canvas_resp.has_focus() {
                                             let shortcut_held =
-                                                modifiers.ctrl || modifiers.alt || vs.sticky_win;
+                                                modifiers.ctrl || modifiers.mac_cmd || modifiers.alt || vs.sticky_win;
                                             if shortcut_held || is_non_text_key(key) {
                                                 if let Some((vk, extended)) = egui_key_to_vk(key) {
                                                     if vs.sticky_win && pressed {
@@ -3736,6 +3737,7 @@ impl RdeskApp {
                                     egui::Event::Text(txt) => {
                                         if canvas_resp.has_focus()
                                             && !mods.ctrl
+                                            && !mods.mac_cmd
                                             && !mods.alt
                                             && !vs.sticky_win
                                         {

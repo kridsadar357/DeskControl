@@ -4,6 +4,25 @@
 1. **macOS Desktop App (`.app` / `.dmg`)** จาก `crates/rdesk-app`
 2. **iOS Native Viewer App (`.ipa` / TestFlight)** จาก `crates/rdesk-mobile-ffi` + `mobile/ios/` (ฝั่ง iOS เป็น **Viewer-only** สำหรับรีโมทไปคุม PC เท่านั้น ตามข้อจำกัด iOS)
 
+
+> ## ✅ สถานะ (ทำเสร็จแล้ว — 2026-12-08)
+> **macOS**
+> - `crates/rdesk-app` build บน macOS ได้แล้ว (Viewer + **Host**)
+> - Host บน macOS: `crates/rdesk-app/src/macos.rs` — จับภาพจอด้วย CoreGraphics (`CGDisplayCreateImage`, ลดขนาด 2:1 อัตโนมัติถ้าจอใหญ่กว่า 2560px), ฉีดเมาส์/คีย์บอร์ดด้วย `CGEvent` (คลิก/ดับเบิลคลิก/ลาก/สกรอล/Unicode text), multi-monitor, ขอสิทธิ์ Screen Recording + Accessibility อัตโนมัติ
+> - การแมปคีย์: Viewer ส่ง Windows VK → Mac: **Ctrl→⌘ Command**, **Win→Control**, Alt→Option; Ctrl+Alt+Del → หน้าต่าง Force Quit (⌘⌥⎋)
+> - Viewer บน Mac: กด ⌘ = Ctrl ฝั่ง Windows (⌘C/⌘V ใช้ได้ตามคาด)
+> - Lock (`pmset displaysleepnow`) / Reboot (System Events) ใช้ได้; Blank Screen / Block Input / Audio บน Mac ยังเป็น stub
+> - สคริปต์แพ็ก: `./deploy/macos/build-macos-dmg.sh` → `target/package/DeskControl.app` + `DeskControl-macos.dmg` (เพิ่มปุ่มใน `pwa/download.html` แล้ว)
+>   - `UNIVERSAL=1` = arm64+x86_64, `SIGN_ID="Developer ID Application: …"` = sign จริง (ค่าเริ่มต้น ad-hoc)
+>
+> **iOS Viewer**
+> - Xcode project พร้อมใช้: `mobile/ios/DeskControl.xcodeproj` (SwiftUI, iOS 16+, bundle `com.tardev.deskcontrol.ios`) — ดู `mobile/ios/README.md`
+> - ฟีเจอร์: Relay status, ID/Password/Unattended/2FA, Recent, Account Login + Cloud Address Book (Keychain + Face ID lock), H.264 hardware decode, Touchpad/Direct, Tap/2-finger tap/Long press/Tap-hold-drag/2-finger scroll/Pinch zoom, คีย์บอร์ด (Thai IME), Macro bar, Audio, Chat, Multi-monitor, Blank/Block, Quick Cmd, OCR
+> - **แก้บั๊กใน `rdesk-mobile-ffi`**: rustls ไม่มี CryptoProvider → panic ตอนต่อ `wss://` (กระทบ Android ด้วย) — เพิ่ม `rustls` feature `ring` + `install_default()` แล้ว **ควร build APK ใหม่**
+> - `build-ios-xcframework.sh`: build เฉพาะ staticlib, ตั้ง `IPHONEOS_DEPLOYMENT_TARGET=16.0`, `IOS_SIM=0` เพื่อข้าม simulator slice
+>
+> **Relay**: แก้ `/healthz` ให้อ่าน request ก่อนปิด socket (เดิมโดน TCP RST บน macOS ทำให้ test fail)
+
 ---
 
 ## สภาพแวดล้อมที่ต้องมีบน macOS

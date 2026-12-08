@@ -240,9 +240,26 @@ mod win_impl {
         pub fn set_block_remote_input(&mut self, _block: bool) {}
         pub fn set_blank_screen(&mut self, _blank: bool) {}
     }
+    #[cfg(target_os = "macos")]
+    pub fn lock_workstation() -> Result<()> {
+        // ⌃⌘Q equivalent: puts the display to sleep, which locks when a password is required.
+        std::process::Command::new("pmset")
+            .arg("displaysleepnow")
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    pub fn reboot_machine() -> Result<()> {
+        std::process::Command::new("osascript")
+            .args(["-e", "tell application \"System Events\" to restart"])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     pub fn lock_workstation() -> Result<()> {
         Ok(())
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn reboot_machine() -> Result<()> {
         Ok(())
     }

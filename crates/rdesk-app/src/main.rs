@@ -9,6 +9,8 @@ mod controls;
 mod files;
 mod host_session;
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
 mod net;
 mod service;
 mod tray;
