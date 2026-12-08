@@ -268,7 +268,7 @@ function startConnect(targetId) {
     channel: null,
     peer: null,
     connected: false,
-    permissions: { allowInput: true, allowClipboard: true, allowFileTransfer: false, allowAudio: false },
+    permissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: false },
     monitors: [],
     activeMonitor: 0,
     cursorX: 0.5,
@@ -379,7 +379,7 @@ function handleSessionBytes(packet) {
         mode: unattendedChk.checked ? 'Unattended' : 'Attended',
         password: pw.length ? pw : null,
         clientName: STORAGE_UNATTENDED_NOTE,
-        requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: false, allowAudio: false },
+        requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: false },
       });
     } catch (e) {
       teardownSession(`Handshake failed: ${e.message}`);
