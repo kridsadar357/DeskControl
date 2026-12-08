@@ -462,9 +462,12 @@ input:focus { border-color: #3b82f6; }
 /* Drawers */
 .chat-drawer {
   position: fixed;
+  top: calc(58px + env(safe-area-inset-top));
   right: 12px;
-  bottom: calc(64px + env(safe-area-inset-bottom));
-  width: min(340px, calc(100vw - 24px));
+  left: 12px;
+  max-width: 380px;
+  margin-left: auto;
+  max-height: calc(100dvh - 130px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   height: 360px;
   background: rgba(19, 25, 36, 0.96);
   backdrop-filter: blur(16px);

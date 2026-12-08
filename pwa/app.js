@@ -574,12 +574,24 @@ function handleVideoFrame(pkt) {
   }
 }
 
-// ---------------- Mobile Touchpad, Direct Touch & Pinch-to-Zoom ----------------
+// ---------------- Mobile Touchpad, Direct Touch, Long-Press R-Click, Drag & Pinch ----------------
 let activeTouches = new Map();
 let touchMoved = false;
 let touchStartTime = 0;
+let lastTapTime = 0;
+let dragHolding = false;
+let dragLock = false;
+let longPressTimer = null;
 let lastTwoFingerCenter = null;
 let lastPinchDist = null;
+const dragLockBtn = document.getElementById('drag-lock-btn');
+
+function clearLongPress() {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+}
 
 function applyCanvasTransform() {
   if (!session) return;
@@ -599,10 +611,37 @@ function applyCanvasTransform() {
 canvas.addEventListener('touchstart', (e) => {
   if (!session || !session.connected || !session.permissions.allowInput) return;
   e.preventDefault();
+  // Dismiss soft keyboard if user touches the remote canvas to pan/move mouse
+  if (document.activeElement === kbdInput) {
+    kbdInput.blur();
+    kbdBtn.classList.remove('active');
+  }
   touchMoved = false;
   touchStartTime = performance.now();
+  clearLongPress();
   for (const t of e.changedTouches) {
     activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+  }
+  if (activeTouches.size === 1) {
+    const now = performance.now();
+    // Double-tap-and-hold OR Drag Lock -> hold Left Mouse Button while dragging
+    if (dragLock || now - lastTapTime < 280) {
+      dragHolding = true;
+      sendSession({
+        type: 'Input',
+        event: { type: 'MouseButton', button: 'Left', pressed: true, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor },
+      });
+    } else {
+      // Long-press (480ms without moving) -> Right-Click
+      longPressTimer = setTimeout(() => {
+        if (!touchMoved && activeTouches.size === 1 && !dragHolding) {
+          touchMoved = true;
+          sendClick('Right');
+        }
+      }, 480);
+    }
+  } else {
+    clearLongPress();
   }
   if (activeTouches.size === 2) {
     const pts = Array.from(activeTouches.values());
@@ -620,7 +659,10 @@ canvas.addEventListener('touchmove', (e) => {
     if (!prev) return;
     const dx = t.clientX - prev.x;
     const dy = t.clientY - prev.y;
-    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) touchMoved = true;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      touchMoved = true;
+      clearLongPress();
+    }
     activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
 
     const rect = canvas.getBoundingClientRect();
@@ -636,6 +678,7 @@ canvas.addEventListener('touchmove', (e) => {
       event: { type: 'MouseMove', xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor },
     });
   } else if (activeTouches.size === 2) {
+    clearLongPress();
     for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
     const pts = Array.from(activeTouches.values());
     const center = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
@@ -667,10 +710,17 @@ canvas.addEventListener('touchmove', (e) => {
 canvas.addEventListener('touchend', (e) => {
   if (!session || !session.connected || !session.permissions.allowInput) return;
   e.preventDefault();
+  clearLongPress();
   const countBefore = activeTouches.size;
   const elapsed = performance.now() - touchStartTime;
   const t0 = e.changedTouches[0];
-  if (!touchMoved && elapsed < 300) {
+  if (dragHolding) {
+    dragHolding = false;
+    sendSession({
+      type: 'Input',
+      event: { type: 'MouseButton', button: 'Left', pressed: false, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor },
+    });
+  } else if (!touchMoved && elapsed < 300) {
     if (countBefore === 1) {
       if (!session.touchpadMode && t0) {
         const rect = canvas.getBoundingClientRect();
@@ -678,6 +728,7 @@ canvas.addEventListener('touchend', (e) => {
         session.cursorY = Math.min(1, Math.max(0, (t0.clientY - rect.top) / Math.max(1, rect.height)));
       }
       sendClick('Left');
+      lastTapTime = performance.now();
     } else if (countBefore === 2) {
       sendClick('Right');
     }
@@ -931,8 +982,24 @@ fileUploadInput.onchange = async () => {
 };
 
 kbdBtn.onclick = () => {
-  kbdInput.value = '';
-  kbdInput.focus();
+  if (document.activeElement === kbdInput) {
+    kbdInput.blur();
+    kbdBtn.classList.remove('active');
+  } else {
+    kbdInput.value = '';
+    kbdInput.focus();
+    kbdBtn.classList.add('active');
+  }
+};
+
+kbdInput.addEventListener('blur', () => {
+  kbdBtn.classList.remove('active');
+});
+
+dragLockBtn.onclick = () => {
+  dragLock = !dragLock;
+  dragLockBtn.textContent = dragLock ? 'Drag: ON' : 'Drag: Off';
+  dragLockBtn.classList.toggle('active', dragLock);
 };
 
 kbdInput.addEventListener('input', () => {

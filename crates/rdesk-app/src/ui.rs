@@ -1082,14 +1082,12 @@ impl RdeskApp {
         egui::Window::new(peer_title)
             .id(egui::Id::new("host_session_chat_window"))
             .open(&mut open)
-            .default_width(370.0)
-            .default_height(420.0)
+            .fixed_size([370.0, 420.0])
             .show(ctx, |ui| {
                 let msgs = self.host_chats.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
-                let scroll_h = (ui.available_height() - 48.0).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("host_chat_scroll")
-                    .max_height(scroll_h)
+                    .max_height(335.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         render_chat_messages(ui, msgs, &self.config.device_name);
@@ -3801,13 +3799,11 @@ impl RdeskApp {
             egui::Window::new(title)
                 .id(egui::Id::new("viewer_session_chat_window"))
                 .open(&mut open)
-                .default_width(370.0)
-                .default_height(420.0)
+                .fixed_size([370.0, 420.0])
                 .show(ctx, |ui| {
-                    let scroll_h = (ui.available_height() - 48.0).max(160.0);
                     egui::ScrollArea::vertical()
                         .id_salt("viewer_chat_scroll")
-                        .max_height(scroll_h)
+                        .max_height(335.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             render_chat_messages(ui, &vs.chat_messages, &self.config.device_name);
