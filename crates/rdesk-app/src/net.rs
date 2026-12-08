@@ -57,6 +57,7 @@ pub struct PendingConsentRequest {
     pub requested_permissions: SessionPermissions,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ActiveHostSessionInfo {
     pub session_id: u64,
@@ -68,6 +69,7 @@ pub struct ActiveHostSessionInfo {
     pub permissions: SessionPermissions,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum ViewerEvent {
     Connecting {
@@ -98,6 +100,7 @@ pub enum ViewerEvent {
     },
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum HostEvent {
     RelayStatusChanged(RelayStatus),
@@ -126,6 +129,7 @@ pub struct NetworkEngineHandle {
     viewer_files: crate::files::FileTransferManager,
 }
 
+#[allow(dead_code)]
 enum NetCommand {
     UpdateRelayUrl(String),
     RefreshOtp(String),
@@ -171,6 +175,7 @@ enum NetCommand {
     DisconnectAllHostSessions,
 }
 
+#[allow(dead_code)]
 impl NetworkEngineHandle {
     pub fn update_relay_url(&self, url: String) {
         let _ = self.cmd_tx.try_send(NetCommand::UpdateRelayUrl(url));
@@ -1930,6 +1935,22 @@ async fn run_host_incoming_session(
                         Ok(SessionMessage::SendCtrlAltDel) => {
                             worker.send(crate::host_session::HostWorkerCmd::SendCtrlAltDel);
                         }
+                        Ok(SessionMessage::SetBlockRemoteInput(b)) => {
+                            worker.send(crate::host_session::HostWorkerCmd::SetBlockRemoteInput(b));
+                        }
+                        Ok(SessionMessage::SetBlankScreen(b)) => {
+                            worker.send(crate::host_session::HostWorkerCmd::SetBlankScreen(b));
+                        }
+                        Ok(SessionMessage::LockHostScreen) => {
+                            worker.send(crate::host_session::HostWorkerCmd::LockWorkstation);
+                        }
+                        Ok(SessionMessage::RebootAndReconnect) => {
+                            worker.send(crate::host_session::HostWorkerCmd::RebootAndReconnect);
+                        }
+                        Ok(SessionMessage::AudioToggle { enabled }) => {
+                            worker.send(crate::host_session::HostWorkerCmd::AudioToggle(enabled));
+                        }
+                        Ok(SessionMessage::SetViewOnly(_)) => {}
                         Ok(SessionMessage::Clipboard(cb)) => {
                             worker.send(crate::host_session::HostWorkerCmd::ApplyRemoteClipboard(cb));
                         }
@@ -2118,5 +2139,132 @@ mod tests {
             }
         };
         assert!(ended_reason.contains("disconnect everyone"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unattended_argon2_auth_and_rate_limit_enforced() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let server = RelayServer::new(None);
+        tokio::spawn(async move {
+            let _ = server.run_with_listener(listener).await;
+        });
+
+        let relay_url = format!("ws://{relay_addr}/ws");
+        let rt = tokio::runtime::Handle::current();
+
+        let host_id = IdentityKeys::generate();
+        let viewer_id = IdentityKeys::generate();
+
+        let mut host_cfg = AppConfig::default();
+        host_cfg.relay_url = relay_url.clone();
+        host_cfg.direct_tcp_port = 0;
+        host_cfg.unattended_enabled = true;
+        host_cfg.unattended_password_hash =
+            Some(rdesk_core::crypto::hash_password("PermanentPass#42").unwrap());
+
+        let mut viewer_cfg = AppConfig::default();
+        viewer_cfg.relay_url = relay_url;
+        viewer_cfg.direct_tcp_port = 0;
+
+        let (h_ev_tx, mut h_ev_rx) = mpsc::unbounded_channel();
+        let (h_v_tx, _) = mpsc::unbounded_channel();
+        let (v_h_tx, mut v_h_rx) = mpsc::unbounded_channel();
+        let (v_ev_tx, mut v_ev_rx) = mpsc::unbounded_channel();
+
+        let host_handle = spawn_network_engine(
+            &rt,
+            host_id.clone(),
+            host_cfg,
+            "UNUSED01".into(),
+            h_ev_tx,
+            h_v_tx,
+            Arc::new(|| {}),
+        );
+        let viewer_handle = spawn_network_engine(
+            &rt,
+            viewer_id.clone(),
+            viewer_cfg,
+            "UNUSED02".into(),
+            v_h_tx,
+            v_ev_tx,
+            Arc::new(|| {}),
+        );
+
+        async fn wait_online(rx: &mut mpsc::UnboundedReceiver<HostEvent>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .expect("timeout waiting online")
+                    .expect("channel closed");
+                if matches!(ev, HostEvent::RelayStatusChanged(RelayStatus::Online { .. })) {
+                    break;
+                }
+            }
+        }
+        wait_online(&mut h_ev_rx).await;
+        wait_online(&mut v_h_rx).await;
+
+        // Wrong password 5 times triggers rate limiting on the 6th attempt
+        for attempt in 0..6 {
+            viewer_handle.connect_viewer(
+                host_id.peer_id,
+                AuthMode::Unattended,
+                Some("wrong-pass".into()),
+                SessionPermissions::default(),
+            );
+            let reason = loop {
+                let ev = tokio::time::timeout(Duration::from_secs(8), v_ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let ViewerEvent::Disconnected { reason, .. } = ev {
+                    break reason;
+                }
+            };
+            if attempt < 5 {
+                assert!(reason.contains("Invalid password"), "got: {reason}");
+            } else {
+                assert!(reason.contains("Rate limited"), "expected rate limit, got: {reason}");
+            }
+        }
+
+        // Wait — clear rate limit isn't needed for a fresh viewer, or test valid unattended on a fresh viewer ID!
+        let viewer2_id = IdentityKeys::generate();
+        let mut viewer2_cfg = AppConfig::default();
+        viewer2_cfg.relay_url = format!("ws://{relay_addr}/ws");
+        viewer2_cfg.direct_tcp_port = 0;
+        let (v2_h_tx, mut v2_h_rx) = mpsc::unbounded_channel();
+        let (v2_ev_tx, mut v2_ev_rx) = mpsc::unbounded_channel();
+        let viewer2_handle = spawn_network_engine(
+            &rt,
+            viewer2_id,
+            viewer2_cfg,
+            "UNUSED03".into(),
+            v2_h_tx,
+            v2_ev_tx,
+            Arc::new(|| {}),
+        );
+        wait_online(&mut v2_h_rx).await;
+
+        viewer2_handle.connect_viewer(
+            host_id.peer_id,
+            AuthMode::Unattended,
+            Some("PermanentPass#42".into()),
+            SessionPermissions::default(),
+        );
+
+        let connected_sid = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(8), v2_ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ViewerEvent::Connected { session_id, .. } = ev {
+                break session_id;
+            }
+        };
+        assert!(connected_sid > 0);
+        host_handle.disconnect_all_host_sessions();
     }
 }

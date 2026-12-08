@@ -1,12 +1,16 @@
+mod audio;
 mod capture;
 mod clipboard;
 mod codec;
+mod controls;
 mod files;
 mod host_session;
 mod input;
 mod net;
+mod service;
 mod ui;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -25,7 +29,17 @@ struct CliArgs {
     #[arg(long)]
     relay: Option<String>,
     #[arg(long)]
+    connect: Option<String>,
+    #[arg(long)]
     service: bool,
+    #[arg(long)]
+    host_agent: bool,
+    #[arg(long)]
+    install_service: bool,
+    #[arg(long)]
+    uninstall_service: bool,
+    #[arg(long)]
+    sync_dir: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -36,7 +50,23 @@ fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse();
-    let data_dir = default_data_dir(args.service);
+
+    if args.install_service {
+        let fallback_dir = default_data_dir(false);
+        let sync_from = args.sync_dir.as_deref().or(Some(fallback_dir.as_path()));
+        return service::install_windows_service(sync_from);
+    }
+    if args.uninstall_service {
+        return service::uninstall_windows_service();
+    }
+    if args.service {
+        return service::run_windows_service();
+    }
+    if args.host_agent {
+        return service::run_headless_host_agent();
+    }
+
+    let data_dir = default_data_dir(false);
     let identity = load_or_create_identity(&data_dir)?;
     let mut config = load_config(&data_dir);
     if let Some(r) = args.relay {
@@ -60,6 +90,7 @@ fn main() -> Result<()> {
     };
 
     let rt_handle = rt.handle().clone();
+    let prefill_connect = args.connect;
     eframe::run_native(
         "rdesk",
         native_options,
@@ -77,7 +108,7 @@ fn main() -> Result<()> {
                 viewer_tx,
                 repaint_cb,
             );
-            Ok(Box::new(RdeskApp::new(
+            let mut app = RdeskApp::new(
                 data_dir,
                 identity,
                 config,
@@ -85,7 +116,11 @@ fn main() -> Result<()> {
                 net,
                 host_rx,
                 viewer_rx,
-            )))
+            );
+            if let Some(cid) = prefill_connect {
+                app.set_initial_remote_id(cid);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;

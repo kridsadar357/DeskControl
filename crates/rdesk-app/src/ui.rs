@@ -12,12 +12,14 @@ use rdesk_core::protocol::{
 };
 use tokio::sync::mpsc;
 
+use crate::audio::ViewerAudioPlayer;
 use crate::clipboard::ClipboardSyncHandle;
 use crate::codec::{DecodedRgbaFrame, VideoDecoder};
 use crate::files::{
     default_download_dir, list_directory, parent_directory, sanitize_filename, TransferState,
 };
 use crate::input::{egui_key_to_vk, filter_printable_text, is_non_text_key};
+use crate::service::{is_service_installed_and_running, launch_elevated_service_action};
 use crate::net::{
     ActiveHostSessionInfo, ConsentDecision, HostEvent, NetworkEngineHandle, PendingConsentRequest,
     RelayStatus, TransportKind, ViewerEvent,
@@ -114,6 +116,20 @@ pub struct ViewerSessionState {
     chat_draft: String,
     chat_unread: usize,
     next_chat_id: u64,
+
+    // M5 audio and session controls
+    audio_enabled: bool,
+    audio_player: Option<ViewerAudioPlayer>,
+    block_remote_input: bool,
+    blank_remote_screen: bool,
+}
+
+pub struct PendingReconnect {
+    target_id: PeerId,
+    mode: AuthMode,
+    password: Option<String>,
+    started_at: Instant,
+    next_attempt_at: Instant,
 }
 
 pub struct RdeskApp {
@@ -159,6 +175,8 @@ pub struct RdeskApp {
 
     // Viewer session state
     viewer_session: Option<ViewerSessionState>,
+    pending_reconnect: Option<PendingReconnect>,
+    service_status_cache: Option<(Instant, bool, bool)>,
 }
 
 impl RdeskApp {
@@ -204,7 +222,13 @@ impl RdeskApp {
             open_host_chat: None,
             host_next_chat_id: 1,
             viewer_session: None,
+            pending_reconnect: None,
+            service_status_cache: None,
         }
+    }
+
+    pub fn set_initial_remote_id(&mut self, id: String) {
+        self.remote_id_input = id;
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -305,6 +329,10 @@ impl RdeskApp {
                         chat_draft: String::new(),
                         chat_unread: 0,
                         next_chat_id: 1,
+                        audio_enabled: self.config.audio_enabled,
+                        audio_player: None,
+                        block_remote_input: false,
+                        blank_remote_screen: false,
                     });
                 }
                 ViewerEvent::WaitingHostConsent {
@@ -329,6 +357,7 @@ impl RdeskApp {
                     host_name,
                     host_os,
                 } => {
+                    self.pending_reconnect = None;
                     self.config.record_recent(
                         peer.peer_id,
                         Some(host_name.clone()),
@@ -363,6 +392,13 @@ impl RdeskApp {
                                     SessionMessage::Clipboard(payload),
                                 );
                             }));
+                        }
+                        if vs.audio_enabled && permissions.allow_audio {
+                            vs.audio_player = Some(ViewerAudioPlayer::start());
+                            self.net.send_viewer_message(
+                                session_id,
+                                SessionMessage::AudioToggle { enabled: true },
+                            );
                         }
                     }
                     self.net
@@ -415,6 +451,13 @@ impl RdeskApp {
                                         vs.chat_unread += 1;
                                     }
                                 }
+                                SessionMessage::Audio(pkt) => {
+                                    if vs.audio_enabled && vs.permissions.allow_audio {
+                                        if let Some(player) = &vs.audio_player {
+                                            player.enqueue(pkt);
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -422,7 +465,15 @@ impl RdeskApp {
                 }
                 ViewerEvent::Disconnected { reason, .. } => {
                     self.viewer_session = None;
-                    self.connect_error = Some(reason);
+                    if let Some(pr) = &mut self.pending_reconnect {
+                        pr.next_attempt_at = Instant::now() + Duration::from_secs(3);
+                        self.connect_error = Some(format!(
+                            "Waiting for {} to finish rebooting...",
+                            pr.target_id
+                        ));
+                    } else {
+                        self.connect_error = Some(reason);
+                    }
                 }
             }
         }
@@ -522,7 +573,8 @@ impl RdeskApp {
                                 first.peer_id, first.client_name, first.transport, first.session_sas
                             ))
                             .color(egui::Color32::from_rgb(255, 225, 225)),
-                        );
+                        )
+                        .on_hover_text(format!("Peer Fingerprint: {}", first.fingerprint));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
@@ -764,6 +816,64 @@ impl RdeskApp {
                         });
                 });
 
+                #[cfg(windows)]
+                {
+                    ui.separator();
+                    ui.heading("Windows Unattended Service");
+                    let need_refresh = self
+                        .service_status_cache
+                        .map(|(t, _, _)| t.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if need_refresh {
+                        let (inst, run) = is_service_installed_and_running();
+                        self.service_status_cache = Some((Instant::now(), inst, run));
+                    }
+                    let (_, installed, running) = self
+                        .service_status_cache
+                        .unwrap_or((Instant::now(), false, false));
+                    let st_txt = if installed && running {
+                        "Status: Installed & Running (pre-login access active)"
+                    } else if installed {
+                        "Status: Installed (Stopped)"
+                    } else {
+                        "Status: Not Installed"
+                    };
+                    ui.label(st_txt);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Install / Sync Service (Admin)")
+                            .on_hover_text("Installs rdesk Windows service and copies your ID & password config")
+                            .clicked()
+                        {
+                            let _ = save_config(&self.data_dir, &self.config);
+                            match launch_elevated_service_action(true, &self.data_dir) {
+                                Ok(()) => {
+                                    self.service_status_cache = None;
+                                    self.settings_status = Some(
+                                        "Service installation triggered (accept UAC prompt).".into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.settings_status = Some(format!("Service install error: {e}"));
+                                }
+                            }
+                        }
+                        if installed && ui.button("Uninstall Service (Admin)").clicked() {
+                            match launch_elevated_service_action(false, &self.data_dir) {
+                                Ok(()) => {
+                                    self.service_status_cache = None;
+                                    self.settings_status =
+                                        Some("Service uninstall triggered.".into());
+                                }
+                                Err(e) => {
+                                    self.settings_status =
+                                        Some(format!("Service uninstall error: {e}"));
+                                }
+                            }
+                        }
+                    });
+                }
+
                 if let Some(msg) = &self.settings_status {
                     ui.colored_label(egui::Color32::from_rgb(100, 220, 140), msg);
                 }
@@ -841,6 +951,12 @@ impl RdeskApp {
                     if ui.button("Settings").clicked() {
                         self.settings_status = None;
                         self.show_settings = true;
+                    }
+                    if self.pending_reconnect.is_some()
+                        && ui.button("Cancel Reconnect").clicked()
+                    {
+                        self.pending_reconnect = None;
+                        self.connect_error = Some("Auto-reconnect cancelled.".into());
                     }
                 });
             });
@@ -1189,6 +1305,84 @@ impl RdeskApp {
                         ui.checkbox(&mut vs.toolbar_pinned, "Pin");
                         if vs.connected && vs.permissions.allow_file_transfer {
                             ui.toggle_value(&mut vs.show_file_manager, "Files");
+                        }
+                        if vs.connected && vs.permissions.allow_audio {
+                            if ui.toggle_value(&mut vs.audio_enabled, "Audio").changed() {
+                                if vs.audio_enabled {
+                                    vs.audio_player = Some(ViewerAudioPlayer::start());
+                                } else {
+                                    vs.audio_player = None;
+                                }
+                                if let Some(sid) = vs.session_id {
+                                    self.net.send_viewer_message(
+                                        sid,
+                                        SessionMessage::AudioToggle {
+                                            enabled: vs.audio_enabled,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if vs.connected {
+                            ui.menu_button("Actions", |ui| {
+                                if ui
+                                    .checkbox(&mut vs.block_remote_input, "Block Remote User Input")
+                                    .changed()
+                                {
+                                    if let Some(sid) = vs.session_id {
+                                        self.net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::SetBlockRemoteInput(
+                                                vs.block_remote_input,
+                                            ),
+                                        );
+                                    }
+                                }
+                                if ui
+                                    .checkbox(&mut vs.blank_remote_screen, "Blank Remote Screen")
+                                    .changed()
+                                {
+                                    if let Some(sid) = vs.session_id {
+                                        self.net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::SetBlankScreen(vs.blank_remote_screen),
+                                        );
+                                    }
+                                }
+                                if ui.button("Lock Remote PC").clicked() {
+                                    if let Some(sid) = vs.session_id {
+                                        self.net
+                                            .send_viewer_message(sid, SessionMessage::LockHostScreen);
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Reboot & Reconnect").clicked() {
+                                    if let Some(sid) = vs.session_id {
+                                        let mode = if self.use_unattended_auth {
+                                            AuthMode::Unattended
+                                        } else {
+                                            AuthMode::Attended
+                                        };
+                                        let pw = if self.remote_password_input.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.remote_password_input.trim().to_string())
+                                        };
+                                        self.pending_reconnect = Some(PendingReconnect {
+                                            target_id: vs.target_id,
+                                            mode,
+                                            password: pw,
+                                            started_at: Instant::now(),
+                                            next_attempt_at: Instant::now() + Duration::from_secs(10),
+                                        });
+                                        self.net.send_viewer_message(
+                                            sid,
+                                            SessionMessage::RebootAndReconnect,
+                                        );
+                                    }
+                                    ui.close_menu();
+                                }
+                            });
                         }
                         if vs.connected {
                             let chat_lbl = if vs.chat_unread > 0 {
@@ -1966,6 +2160,7 @@ impl RdeskApp {
         }
 
         if disconnect_clicked {
+            self.pending_reconnect = None;
             if let Some(sid) = vs.session_id {
                 self.net.disconnect_viewer(sid);
             }
@@ -1977,6 +2172,30 @@ impl RdeskApp {
 impl eframe::App for RdeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+
+        // Handle Reboot & Reconnect supervisor
+        if self.viewer_session.is_none() {
+            if let Some(pr) = &mut self.pending_reconnect {
+                if pr.started_at.elapsed() > Duration::from_secs(180) {
+                    self.connect_error = Some("Timed out waiting for remote PC after reboot.".into());
+                    self.pending_reconnect = None;
+                } else if Instant::now() >= pr.next_attempt_at {
+                    let target = pr.target_id;
+                    let mode = pr.mode;
+                    let pw = pr.password.clone();
+                    pr.next_attempt_at = Instant::now() + Duration::from_secs(4);
+                    self.net.connect_viewer(
+                        target,
+                        mode,
+                        pw,
+                        SessionPermissions::default(),
+                    );
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        }
+
         self.render_active_host_banner(ctx);
         self.render_host_chat_window(ctx);
         self.render_consent_modals(ctx);

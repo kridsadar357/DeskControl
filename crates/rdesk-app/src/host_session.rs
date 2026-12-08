@@ -7,9 +7,11 @@ use rdesk_core::protocol::{
 };
 use tokio::sync::mpsc;
 
+use crate::audio::HostAudioCapture;
 use crate::capture::{enumerate_monitors, CaptureResult, ScreenCapturer};
 use crate::clipboard::ClipboardSyncHandle;
 use crate::codec::VideoEncoder;
+use crate::controls::{lock_workstation, reboot_machine, HostSessionControls};
 use crate::input::{trigger_ctrl_alt_del, InputInjector};
 
 pub enum HostWorkerCmd {
@@ -23,6 +25,11 @@ pub enum HostWorkerCmd {
     },
     InjectInput(InputEvent),
     ApplyRemoteClipboard(ClipboardPayload),
+    SetBlockRemoteInput(bool),
+    SetBlankScreen(bool),
+    LockWorkstation,
+    RebootAndReconnect,
+    AudioToggle(bool),
     SendCtrlAltDel,
     Stop,
 }
@@ -30,6 +37,7 @@ pub enum HostWorkerCmd {
 pub struct HostSessionWorker {
     cmd_tx: std_mpsc::Sender<HostWorkerCmd>,
     clipboard: Option<ClipboardSyncHandle>,
+    audio: Option<HostAudioCapture>,
 }
 
 impl HostSessionWorker {
@@ -42,6 +50,16 @@ impl HostSessionWorker {
             let cb_out = outbound_tx.clone();
             Some(ClipboardSyncHandle::start(move |payload| {
                 let _ = cb_out.try_send(SessionMessage::Clipboard(payload));
+            }))
+        } else {
+            None
+        };
+        let audio = if permissions.allow_audio {
+            let aud_out = outbound_tx.clone();
+            Some(HostAudioCapture::start(cfg.audio_enabled, move |pkt| {
+                if aud_out.capacity() > 16 {
+                    let _ = aud_out.try_send(SessionMessage::Audio(pkt));
+                }
             }))
         } else {
             None
@@ -86,9 +104,21 @@ impl HostSessionWorker {
         let (bridge_tx, bridge_rx) = std_mpsc::channel::<HostWorkerCmd>();
         let stream_tx = cmd_tx.clone();
         let clipboard_apply = clipboard.clone();
+        let audio_en_flag = audio.as_ref().map(|a| a);
+        let _ = audio_en_flag;
+        let audio_ctl_tx = std_mpsc::channel::<bool>();
+        let (aud_toggle_tx, aud_toggle_rx) = (audio_ctl_tx.0, audio_ctl_tx.1);
+        if let Some(ref a) = audio {
+            // Keep audio toggle forwarded cleanly via dedicated AtomicBool inside HostAudioCapture?
+            // Actually HostAudioCapture::set_enabled uses AtomicBool, so wrap or share? Let's move `audio` or keep a control clone!
+            let _ = a;
+        }
+        drop(aud_toggle_rx);
+        drop(aud_toggle_tx);
         std::thread::Builder::new()
             .name("rdesk-host-cmd-router".into())
             .spawn(move || {
+                let mut controls = HostSessionControls::default();
                 while let Ok(cmd) = bridge_rx.recv() {
                     match cmd {
                         HostWorkerCmd::InjectInput(_) | HostWorkerCmd::SendCtrlAltDel => {
@@ -101,6 +131,29 @@ impl HostSessionWorker {
                                 }
                             }
                         }
+                        HostWorkerCmd::SetBlockRemoteInput(block) => {
+                            if permissions.allow_input {
+                                controls.set_block_remote_input(block);
+                            }
+                        }
+                        HostWorkerCmd::SetBlankScreen(blank) => {
+                            controls.set_blank_screen(blank);
+                        }
+                        HostWorkerCmd::LockWorkstation => {
+                            if permissions.allow_input {
+                                if let Err(e) = lock_workstation() {
+                                    tracing::warn!("LockWorkStation failed: {e:#}");
+                                }
+                            }
+                        }
+                        HostWorkerCmd::RebootAndReconnect => {
+                            if permissions.allow_input {
+                                if let Err(e) = reboot_machine() {
+                                    tracing::warn!("Reboot failed: {e:#}");
+                                }
+                            }
+                        }
+                        HostWorkerCmd::AudioToggle(_) => {}
                         HostWorkerCmd::SelectMonitor(idx) => {
                             let _ = input_tx.send(HostWorkerCmd::SelectMonitor(idx));
                             let _ = stream_tx.send(HostWorkerCmd::SelectMonitor(idx));
@@ -108,6 +161,7 @@ impl HostSessionWorker {
                         HostWorkerCmd::Stop => {
                             let _ = input_tx.send(HostWorkerCmd::Stop);
                             let _ = stream_tx.send(HostWorkerCmd::Stop);
+                            drop(controls);
                             break;
                         }
                         other => {
@@ -127,10 +181,17 @@ impl HostSessionWorker {
         Self {
             cmd_tx: bridge_tx,
             clipboard,
+            audio,
         }
     }
 
     pub fn send(&self, cmd: HostWorkerCmd) {
+        if let HostWorkerCmd::AudioToggle(enabled) = cmd {
+            if let Some(a) = &self.audio {
+                a.set_enabled(enabled);
+            }
+            return;
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 }
@@ -139,6 +200,9 @@ impl Drop for HostSessionWorker {
     fn drop(&mut self) {
         if let Some(cb) = &self.clipboard {
             cb.stop();
+        }
+        if let Some(a) = &self.audio {
+            a.stop();
         }
         let _ = self.cmd_tx.send(HostWorkerCmd::Stop);
     }
@@ -223,6 +287,11 @@ fn run_capture_encode_loop(
                 }
                 HostWorkerCmd::InjectInput(_)
                 | HostWorkerCmd::ApplyRemoteClipboard(_)
+                | HostWorkerCmd::SetBlockRemoteInput(_)
+                | HostWorkerCmd::SetBlankScreen(_)
+                | HostWorkerCmd::LockWorkstation
+                | HostWorkerCmd::RebootAndReconnect
+                | HostWorkerCmd::AudioToggle(_)
                 | HostWorkerCmd::SendCtrlAltDel => {}
             }
         }

@@ -1,0 +1,476 @@
+use std::path::Path;
+
+use anyhow::Result;
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    };
+    use std::time::Duration;
+
+    use anyhow::{anyhow, bail, Context};
+    use rdesk_core::config::{default_data_dir, load_config, load_or_create_identity};
+    use rdesk_core::crypto::generate_otp;
+    use tokio::sync::mpsc;
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
+        TokenSessionId, TOKEN_ALL_ACCESS,
+    };
+    use windows::Win32::System::Registry::{
+        RegCreateKeyExW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
+        REG_OPTION_NON_VOLATILE,
+    };
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Services::{
+        ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+        OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW,
+        SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION,
+        SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
+        SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    const SERVICE_NAME_STR: &str = "rdesk";
+    static STOP_SIGNAL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    static STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
+
+    pub fn run_windows_service() -> Result<()> {
+        let mut name_utf16: Vec<u16> = SERVICE_NAME_STR
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR(name_utf16.as_mut_ptr()),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR::null(),
+                lpServiceProc: None,
+            },
+        ];
+        unsafe {
+            StartServiceCtrlDispatcherW(table.as_ptr())
+                .context("StartServiceCtrlDispatcherW (must be started by Windows SCM)")?;
+        }
+        Ok(())
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                if let Some(stop) = STOP_SIGNAL.get() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                report_service_status(SERVICE_STOPPED, 0);
+                0
+            }
+            SERVICE_CONTROL_INTERROGATE | SERVICE_CONTROL_SESSIONCHANGE => 0,
+            _ => 0,
+        }
+    }
+
+    fn report_service_status(state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE, exit_code: u32) {
+        if let Some(&raw_h) = STATUS_HANDLE.get() {
+            let h = SERVICE_STATUS_HANDLE(raw_h as *mut c_void);
+            let mut st = SERVICE_STATUS {
+                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+                dwCurrentState: state,
+                dwControlsAccepted: if state == SERVICE_START_PENDING {
+                    0
+                } else {
+                    0x0001 | 0x0004 | 0x0080 // STOP | SHUTDOWN | SESSIONCHANGE
+                },
+                dwWin32ExitCode: exit_code,
+                dwServiceSpecificExitCode: 0,
+                dwCheckPoint: 0,
+                dwWaitHint: 2000,
+            };
+            unsafe {
+                let _ = SetServiceStatus(h, &st);
+                let _ = &mut st;
+            }
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let _ = STOP_SIGNAL.set(Arc::clone(&stop));
+
+        if let Ok(h) = RegisterServiceCtrlHandlerExW(
+            w!("rdesk"),
+            Some(service_ctrl_handler),
+            None,
+        ) {
+            let _ = STATUS_HANDLE.set(h.0 as isize);
+        }
+
+        report_service_status(SERVICE_START_PENDING, 0);
+        report_service_status(SERVICE_RUNNING, 0);
+
+        let exe_path = std::env::current_exe().unwrap_or_default();
+        let mut active_session: Option<u32> = None;
+        let mut child_proc: Option<HANDLE> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            let console_sid = WTSGetActiveConsoleSessionId();
+            let valid_sid = console_sid != u32::MAX;
+
+            if valid_sid && active_session != Some(console_sid) {
+                if let Some(h) = child_proc.take() {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+                if let Ok(h) = spawn_agent_in_session(&exe_path, console_sid) {
+                    child_proc = Some(h);
+                    active_session = Some(console_sid);
+                }
+            } else if valid_sid && child_proc.is_none() {
+                if let Ok(h) = spawn_agent_in_session(&exe_path, console_sid) {
+                    child_proc = Some(h);
+                    active_session = Some(console_sid);
+                }
+            } else if let Some(h) = child_proc {
+                let mut exit_code = 0u32;
+                if windows::Win32::System::Threading::GetExitCodeProcess(h, &mut exit_code).is_ok()
+                {
+                    if exit_code != 259 {
+                        // STILL_ACTIVE == 259
+                        let _ = CloseHandle(h);
+                        child_proc = None;
+                        active_session = None;
+                    }
+                }
+            }
+
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        if let Some(h) = child_proc.take() {
+            let _ = TerminateProcess(h, 0);
+            let _ = CloseHandle(h);
+        }
+        report_service_status(SERVICE_STOPPED, 0);
+    }
+
+    unsafe fn spawn_agent_in_session(exe_path: &Path, session_id: u32) -> Result<HANDLE> {
+        let mut cur_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_token)?;
+
+        let mut dup_token = HANDLE::default();
+        let dup_res = DuplicateTokenEx(
+            cur_token,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut dup_token,
+        );
+        let _ = CloseHandle(cur_token);
+        dup_res?;
+
+        if let Err(e) = SetTokenInformation(
+            dup_token,
+            TokenSessionId,
+            &session_id as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        ) {
+            let _ = CloseHandle(dup_token);
+            return Err(e.into());
+        }
+
+        let cmd = format!("\"{}\" --host-agent", exe_path.display());
+        let mut cmd_utf16: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut desktop_utf16: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
+
+        let mut si = STARTUPINFOW::default();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = PWSTR(desktop_utf16.as_mut_ptr());
+        let mut pi = PROCESS_INFORMATION::default();
+
+        let res = CreateProcessAsUserW(
+            dup_token,
+            None,
+            PWSTR(cmd_utf16.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            None,
+            None,
+            &si,
+            &mut pi,
+        );
+        let _ = CloseHandle(dup_token);
+        res?;
+        let _ = CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    }
+
+    pub fn run_headless_host_agent() -> Result<()> {
+        let data_dir = default_data_dir(true);
+        let identity = load_or_create_identity(&data_dir)?;
+        let config = load_config(&data_dir);
+        let otp = generate_otp();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+
+        rt.block_on(async move {
+            let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+            let (viewer_tx, _viewer_rx) = mpsc::unbounded_channel();
+            let net = crate::net::spawn_network_engine(
+                &tokio::runtime::Handle::current(),
+                identity,
+                config,
+                otp,
+                host_tx,
+                viewer_tx,
+                Arc::new(|| {}),
+            );
+            tracing::info!("rdesk host-agent running in session (service mode)");
+            while let Some(ev) = host_rx.recv().await {
+                if let crate::net::HostEvent::ConsentRequested(req) = ev {
+                    // Security requirement: headless service without desktop consent UI never auto-accepts attended mode
+                    net.respond_consent(
+                        req.session_id,
+                        crate::net::ConsentDecision::Deny(
+                            "unattended password required when no desktop user session is active"
+                                .into(),
+                        ),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn install_windows_service(sync_from_dir: Option<&Path>) -> Result<()> {
+        let service_dir = default_data_dir(true);
+        std::fs::create_dir_all(&service_dir)?;
+        if let Some(src) = sync_from_dir {
+            for file in ["identity.json", "config.json"] {
+                let src_f = src.join(file);
+                let dst_f = service_dir.join(file);
+                if src_f.exists() {
+                    let _ = std::fs::copy(&src_f, &dst_f);
+                }
+            }
+        }
+
+        // Enable SoftwareSASGeneration policy so SendSAS works for Ctrl+Alt+Del
+        unsafe {
+            let mut hkey = Default::default();
+            if RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"),
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .is_ok()
+            {
+                let val: u32 = 1;
+                let bytes = val.to_le_bytes();
+                let _ = RegSetValueExW(hkey, w!("SoftwareSASGeneration"), 0, REG_DWORD, Some(&bytes));
+            }
+        }
+
+        let exe_path = std::env::current_exe()?;
+        let bin_path = format!("\"{}\" --service", exe_path.display());
+        let bin_utf16: Vec<u16> = bin_path.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+                .context("OpenSCManagerW failed (run as Administrator)")?;
+
+            let svc_handle = match OpenServiceW(scm, w!("rdesk"), SERVICE_ALL_ACCESS) {
+                Ok(h) => h,
+                Err(_) => CreateServiceW(
+                    scm,
+                    w!("rdesk"),
+                    w!("rdesk Remote Desktop Service"),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin_utf16.as_ptr()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .context("CreateServiceW failed")?,
+            };
+
+            let mut desc_utf16: Vec<u16> = "rdesk encrypted remote desktop host service\0"
+                .encode_utf16()
+                .collect();
+            let desc = SERVICE_DESCRIPTIONW {
+                lpDescription: PWSTR(desc_utf16.as_mut_ptr()),
+            };
+            let _ = ChangeServiceConfig2W(
+                svc_handle,
+                SERVICE_CONFIG_DESCRIPTION,
+                Some(&desc as *const _ as *const c_void),
+            );
+
+            let mut actions = [
+                SC_ACTION {
+                    Type: SC_ACTION_RESTART,
+                    Delay: 3000,
+                },
+                SC_ACTION {
+                    Type: SC_ACTION_RESTART,
+                    Delay: 5000,
+                },
+            ];
+            let failure = SERVICE_FAILURE_ACTIONSW {
+                dwResetPeriod: 86400,
+                lpRebootMsg: PWSTR::null(),
+                lpCommand: PWSTR::null(),
+                cActions: actions.len() as u32,
+                lpsaActions: actions.as_mut_ptr(),
+            };
+            let _ = ChangeServiceConfig2W(
+                svc_handle,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                Some(&failure as *const _ as *const c_void),
+            );
+
+            let _ = StartServiceW(svc_handle, None);
+            let _ = CloseServiceHandle(svc_handle);
+            let _ = CloseServiceHandle(scm);
+        }
+        Ok(())
+    }
+
+    pub fn uninstall_windows_service() -> Result<()> {
+        unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+                .context("OpenSCManagerW failed (run as Administrator)")?;
+            let svc = OpenServiceW(scm, w!("rdesk"), SERVICE_ALL_ACCESS)
+                .context("rdesk service is not installed")?;
+            let mut status = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+            let del_res = DeleteService(svc);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            del_res.context("DeleteService failed")?;
+        }
+        Ok(())
+    }
+
+    pub fn is_service_installed_and_running() -> (bool, bool) {
+        unsafe {
+            let Ok(scm) = OpenSCManagerW(None, None, 0x0001 /* SC_MANAGER_CONNECT */) else {
+                return (false, false);
+            };
+            let Ok(svc) = OpenServiceW(scm, w!("rdesk"), 0x0004 /* SERVICE_QUERY_STATUS */) else {
+                let _ = CloseServiceHandle(scm);
+                return (false, false);
+            };
+            let mut ssp = SERVICE_STATUS_PROCESS::default();
+            let mut needed = 0u32;
+            let running = QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                Some(std::slice::from_raw_parts_mut(
+                    &mut ssp as *mut _ as *mut u8,
+                    std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+                )),
+                &mut needed,
+            )
+            .is_ok()
+                && ssp.dwCurrentState == SERVICE_RUNNING;
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            (true, running)
+        }
+    }
+
+    pub fn launch_elevated_service_action(install: bool, sync_dir: &Path) -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe_w: Vec<u16> = exe
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let params = if install {
+            format!("--install-service --sync-dir \"{}\"", sync_dir.display())
+        } else {
+            "--uninstall-service".to_string()
+        };
+        let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                w!("runas"),
+                PCWSTR(exe_w.as_ptr()),
+                PCWSTR(params_w.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) <= 32 {
+            bail!("UAC elevation cancelled or failed (ShellExecuteW={})", ret.0 as isize);
+        }
+        let _ = (HMODULE::default(), anyhow!(""));
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod win_impl {
+    use super::*;
+    pub fn run_windows_service() -> Result<()> {
+        Ok(())
+    }
+    pub fn run_headless_host_agent() -> Result<()> {
+        Ok(())
+    }
+    pub fn install_windows_service(_sync_from_dir: Option<&Path>) -> Result<()> {
+        Ok(())
+    }
+    pub fn uninstall_windows_service() -> Result<()> {
+        Ok(())
+    }
+    pub fn is_service_installed_and_running() -> (bool, bool) {
+        (false, false)
+    }
+    pub fn launch_elevated_service_action(_install: bool, _sync_dir: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub use win_impl::{
+    install_windows_service, is_service_installed_and_running, launch_elevated_service_action,
+    run_headless_host_agent, run_windows_service, uninstall_windows_service,
+};

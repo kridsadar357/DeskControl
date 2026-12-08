@@ -618,6 +618,7 @@ mod win_impl {
             }
         }
 
+        #[allow(dead_code)]
         pub fn monitors(&self) -> Vec<MonitorInfo> {
             self.targets.iter().map(|t| t.info.clone()).collect()
         }
