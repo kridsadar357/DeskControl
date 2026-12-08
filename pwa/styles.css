@@ -43,7 +43,7 @@ html, body {
   flex-direction: column;
   gap: 14px;
   background-image:
-    linear-gradient(180deg, rgba(11, 27, 44, 0.56) 0%, rgba(15, 32, 46, 0.34) 55%, rgba(14, 20, 28, 0.45) 100%),
+    linear-gradient(180deg, rgba(14, 24, 38, 0.58) 0%, rgba(16, 26, 38, 0.28) 52%, rgba(16, 20, 26, 0.42) 100%),
     url("/beach-bg.jpg");
   background-size: cover;
   background-position: center bottom;
