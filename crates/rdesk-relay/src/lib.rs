@@ -91,6 +91,31 @@ impl RelayServer {
             return Ok(());
         }
 
+        if head.starts_with("GET ") && !head_lower.contains("upgrade: websocket") {
+            let req_path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/");
+            if let Some((ctype, body)) = serve_pwa_asset(req_path) {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(hdr.as_bytes()).await?;
+                stream.write_all(body).await?;
+                stream.shutdown().await?;
+                return Ok(());
+            }
+            let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+            stream.write_all(not_found).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+
         let mut forwarded_ip: Option<IpAddr> = None;
         let ws_stream = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
             if let Some(cf) = req.headers().get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
@@ -494,6 +519,42 @@ impl RelayServer {
             self.close_session(sid, "peer disconnected".into(), Some(peer_id))
                 .await;
         }
+    }
+}
+
+fn serve_pwa_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    match path {
+        "/" | "/index.html" => Some((
+            "text/html; charset=utf-8",
+            include_bytes!("../../../pwa/index.html"),
+        )),
+        "/styles.css" => Some((
+            "text/css; charset=utf-8",
+            include_bytes!("../../../pwa/styles.css"),
+        )),
+        "/app.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("../../../pwa/app.js"),
+        )),
+        "/crypto.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("../../../pwa/crypto.js"),
+        )),
+        "/protocol.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("../../../pwa/protocol.js"),
+        )),
+        "/manifest.webmanifest" => Some((
+            "application/manifest+json; charset=utf-8",
+            include_bytes!("../../../pwa/manifest.webmanifest"),
+        )),
+        "/sw.js" => Some((
+            "application/javascript; charset=utf-8",
+            include_bytes!("../../../pwa/sw.js"),
+        )),
+        "/icon-192.png" => Some(("image/png", include_bytes!("../../../pwa/icon-192.png"))),
+        "/icon-512.png" => Some(("image/png", include_bytes!("../../../pwa/icon-512.png"))),
+        _ => None,
     }
 }
 

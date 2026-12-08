@@ -1,0 +1,727 @@
+import {
+  generateIdentity,
+  peerFingerprint,
+  signRegistration,
+  NoiseXXInitiator,
+} from './crypto.js';
+import { encodeVersioned, decodeVersioned } from './protocol.js';
+
+const STORAGE_RECENT = 'deskcontrol_pwa_recent_v1';
+const STORAGE_UNATTENDED_NOTE = 'DeskControl Mobile';
+
+// Register Service Worker for PWA installability
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+// DOM refs
+const homeView = document.getElementById('home-view');
+const viewerView = document.getElementById('viewer-view');
+const relayPill = document.getElementById('relay-pill');
+const relayStatusText = document.getElementById('relay-status-text');
+const myPeerIdEl = document.getElementById('my-peer-id');
+const connectForm = document.getElementById('connect-form');
+const remoteIdInput = document.getElementById('remote-id');
+const remotePwInput = document.getElementById('remote-pw');
+const unattendedChk = document.getElementById('unattended-chk');
+const connectErrorEl = document.getElementById('connect-error');
+const recentListEl = document.getElementById('recent-list');
+const refreshPresenceBtn = document.getElementById('refresh-presence-btn');
+
+const sessionTitleEl = document.getElementById('session-title');
+const sessionStatsEl = document.getElementById('session-stats');
+const sessionSasEl = document.getElementById('session-sas');
+const monitorSelect = document.getElementById('monitor-select');
+const modeBtn = document.getElementById('mode-btn');
+const kbdBtn = document.getElementById('kbd-btn');
+const chatBtn = document.getElementById('chat-btn');
+const disconnectBtn = document.getElementById('disconnect-btn');
+const canvas = document.getElementById('remote-canvas');
+const ctx2d = canvas.getContext('2d');
+const overlayEl = document.getElementById('connecting-overlay');
+const overlayTitleEl = document.getElementById('overlay-title');
+const overlayStageEl = document.getElementById('overlay-stage');
+const overlaySasEl = document.getElementById('overlay-sas');
+const cancelConnectBtn = document.getElementById('cancel-connect-btn');
+const kbdInput = document.getElementById('kbd-input');
+const chatDrawer = document.getElementById('chat-drawer');
+const closeChatBtn = document.getElementById('close-chat-btn');
+const chatMessagesEl = document.getElementById('chat-messages');
+const chatForm = document.getElementById('chat-form');
+const chatInput = document.getElementById('chat-input');
+
+const identity = generateIdentity();
+myPeerIdEl.textContent = formatPeerId(identity.peerId);
+
+let ws = null;
+let relayOnline = false;
+let onlinePeers = new Set();
+let nextRequestId = 1;
+let pingTimer = null;
+let presenceTimer = null;
+
+// Active viewer session state
+let session = null;
+
+function formatPeerId(n) {
+  const s = String(n).padStart(9, '0');
+  return `${s.slice(0, 3)} ${s.slice(3, 6)} ${s.slice(6, 9)}`;
+}
+
+function parsePeerId(raw) {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length !== 9) return null;
+  const n = Number(digits);
+  return n >= 100_000_000 && n <= 999_999_999 ? n : null;
+}
+
+function loadRecent() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_RECENT) || '[]');
+  } catch {
+    return [];
+  }
+}
+
+function saveRecent(peerId, hostName, fp) {
+  const list = loadRecent().filter((p) => p.peerId !== peerId);
+  list.unshift({ peerId, alias: hostName || formatPeerId(peerId), fp: fp || '' });
+  localStorage.setItem(STORAGE_RECENT, JSON.stringify(list.slice(0, 20)));
+  renderRecent();
+}
+
+function renderRecent() {
+  const list = loadRecent();
+  if (list.length === 0) {
+    recentListEl.innerHTML = '<p class="muted">No recent connections yet.</p>';
+    return;
+  }
+  recentListEl.innerHTML = '';
+  for (const p of list) {
+    const row = document.createElement('div');
+    row.className = 'recent-item';
+    const isOn = onlinePeers.has(p.peerId);
+    row.innerHTML = `
+      <div class="recent-meta">
+        <div class="recent-title">
+          <span class="peer-dot ${isOn ? 'online' : ''}"></span>
+          <span>${escapeHtml(p.alias)}</span>
+        </div>
+        <div class="recent-sub">${formatPeerId(p.peerId)}${p.fp ? ' · ' + escapeHtml(p.fp) : ''}</div>
+      </div>
+      <button type="button" class="btn-primary-sm">Connect</button>
+    `;
+    row.querySelector('button').onclick = () => {
+      remoteIdInput.value = formatPeerId(p.peerId);
+      startConnect(p.peerId);
+    };
+    recentListEl.appendChild(row);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function setRelayState(kind, text) {
+  relayPill.className = `status-pill ${kind}`;
+  relayStatusText.textContent = text;
+}
+
+function relayWsUrl() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/ws`;
+}
+
+function sendRelay(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(encodeVersioned('RelayMessage', msg));
+  }
+}
+
+function checkRecentPresence() {
+  if (!relayOnline) return;
+  const ids = loadRecent().map((p) => p.peerId);
+  if (ids.length > 0) sendRelay({ type: 'CheckPeers', peerIds: ids });
+}
+
+function connectRelay() {
+  setRelayState('connecting', 'Connecting...');
+  relayOnline = false;
+  ws = new WebSocket(relayWsUrl());
+  ws.binaryType = 'arraybuffer';
+
+  ws.onmessage = (ev) => {
+    try {
+      const msg = decodeVersioned('RelayMessage', new Uint8Array(ev.data));
+      handleRelayMessage(msg);
+    } catch (e) {
+      console.warn('relay decode err', e);
+    }
+  };
+
+  ws.onclose = () => {
+    relayOnline = false;
+    setRelayState('offline', 'Offline');
+    if (pingTimer) clearInterval(pingTimer);
+    if (presenceTimer) clearInterval(presenceTimer);
+    setTimeout(connectRelay, 3000);
+  };
+
+  ws.onerror = () => {
+    setRelayState('offline', 'Relay Error');
+  };
+}
+
+function handleRelayMessage(msg) {
+  if (msg.type === 'ServerChallenge') {
+    sendRelay({
+      type: 'RegisterPeer',
+      peerId: identity.peerId,
+      idSalt: identity.idSalt,
+      ed25519Pk: identity.edPub,
+      x25519Pk: identity.xPub,
+      signature: signRegistration(identity, msg.nonce),
+      localCandidates: { tcpAddrs: [], udpAddrs: [] },
+    });
+  } else if (msg.type === 'Registered') {
+    relayOnline = true;
+    setRelayState('online', 'Ready');
+    checkRecentPresence();
+    pingTimer = setInterval(() => sendRelay({ type: 'Ping', tsMs: Date.now() }), 20000);
+    presenceTimer = setInterval(checkRecentPresence, 10000);
+  } else if (msg.type === 'PeersStatus') {
+    onlinePeers = new Set(msg.online);
+    renderRecent();
+  } else if (msg.type === 'ConnectAck') {
+    if (session && session.requestId === msg.requestId) {
+      session.sessionId = msg.sessionId;
+      session.noise = new NoiseXXInitiator(identity);
+      session.stage = 'handshake';
+      overlayStageEl.textContent = 'Running Noise_XX E2E handshake...';
+      const m1 = session.noise.writeMsg1();
+      sendRelay({ type: 'RelayData', sessionId: msg.sessionId, data: m1 });
+    }
+  } else if (msg.type === 'ConnectError') {
+    if (session && session.requestId === msg.requestId) {
+      teardownSession(msg.reason || 'Connection failed');
+    }
+  } else if (msg.type === 'RelayData') {
+    if (session && session.sessionId === msg.sessionId) {
+      handleSessionBytes(msg.data);
+    }
+  } else if (msg.type === 'CloseSession') {
+    if (session && session.sessionId === msg.sessionId) {
+      teardownSession(msg.reason || 'Session closed by host');
+    }
+  }
+}
+
+function startConnect(targetId) {
+  if (!relayOnline) {
+    showConnectError('Relay is offline. Please wait...');
+    return;
+  }
+  connectErrorEl.classList.add('hidden');
+  const reqId = nextRequestId++;
+  session = {
+    requestId: reqId,
+    targetId,
+    sessionId: null,
+    stage: 'dialing',
+    noise: null,
+    channel: null,
+    peer: null,
+    connected: false,
+    permissions: { allowInput: true, allowClipboard: true, allowFileTransfer: false, allowAudio: false },
+    monitors: [],
+    activeMonitor: 0,
+    cursorX: 0.5,
+    cursorY: 0.5,
+    touchpadMode: true,
+    decoder: null,
+    sps: null,
+    pps: null,
+    decoderConfigured: false,
+    frameCount: 0,
+    fpsWindowStart: performance.now(),
+    nextChatId: 1,
+    unreadChat: 0,
+    sessionPingTimer: null,
+  };
+
+  homeView.classList.add('hidden');
+  viewerView.classList.remove('hidden');
+  overlayEl.classList.remove('hidden');
+  overlayTitleEl.textContent = `Connecting to ${formatPeerId(targetId)}`;
+  overlayStageEl.textContent = 'Contacting peer via relay...';
+  overlaySasEl.classList.add('hidden');
+  sessionTitleEl.textContent = formatPeerId(targetId);
+  sessionSasEl.classList.add('hidden');
+  monitorSelect.classList.add('hidden');
+  chatMessagesEl.innerHTML = '';
+
+  sendRelay({
+    type: 'ConnectRequest',
+    requestId: reqId,
+    targetId,
+    directCandidates: { tcpAddrs: [], udpAddrs: [] },
+  });
+}
+
+function teardownSession(errorMsg) {
+  if (session) {
+    if (session.sessionPingTimer) clearInterval(session.sessionPingTimer);
+    if (session.sessionId != null) {
+      if (session.channel) {
+        try { sendSession({ type: 'Disconnect', reason: 'viewer disconnected' }); } catch {}
+      }
+      sendRelay({ type: 'CloseSession', sessionId: session.sessionId, reason: 'closed' });
+    }
+    if (session.decoder) {
+      try { session.decoder.close(); } catch {}
+    }
+  }
+  session = null;
+  viewerView.classList.add('hidden');
+  homeView.classList.remove('hidden');
+  chatDrawer.classList.add('hidden');
+  if (errorMsg) showConnectError(errorMsg);
+}
+
+function showConnectError(msg) {
+  connectErrorEl.textContent = msg;
+  connectErrorEl.classList.remove('hidden');
+}
+
+function sendSession(msg) {
+  if (!session || !session.channel || session.sessionId == null) return;
+  const plain = encodeVersioned('SessionMessage', msg);
+  const packets = session.channel.encryptFrame(plain);
+  for (const pkt of packets) {
+    sendRelay({ type: 'RelayData', sessionId: session.sessionId, data: pkt });
+  }
+}
+
+function handleSessionBytes(packet) {
+  if (!session) return;
+  if (session.stage === 'handshake') {
+    try {
+      const { msg3, channel, peer } = session.noise.processMsg2AndWriteMsg3(
+        packet,
+        decodeVersioned,
+        encodeVersioned,
+        session.targetId
+      );
+      session.channel = channel;
+      session.peer = peer;
+      session.stage = 'auth';
+      sendRelay({ type: 'RelayData', sessionId: session.sessionId, data: msg3 });
+
+      overlaySasEl.textContent = `E2E SAS: ${peer.sessionSas} · FP: ${peer.fingerprint}`;
+      overlaySasEl.classList.remove('hidden');
+      sessionSasEl.textContent = `SAS ${peer.sessionSas}`;
+      sessionSasEl.classList.remove('hidden');
+      overlayStageEl.textContent = 'Authenticating...';
+
+      const pw = remotePwInput.value.trim();
+      sendSession({
+        type: 'AuthRequest',
+        mode: unattendedChk.checked ? 'Unattended' : 'Attended',
+        password: pw.length ? pw : null,
+        clientName: STORAGE_UNATTENDED_NOTE,
+        requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: false, allowAudio: false },
+      });
+    } catch (e) {
+      teardownSession(`Handshake failed: ${e.message}`);
+    }
+    return;
+  }
+
+  try {
+    const plain = session.channel.decryptPacket(packet);
+    if (!plain) return;
+    const msg = decodeVersioned('SessionMessage', plain);
+    handleSessionMessage(msg);
+  } catch (e) {
+    console.warn('decrypt/decode error', e);
+  }
+}
+
+function handleSessionMessage(msg) {
+  if (!session) return;
+  if (msg.type === 'AuthStatusUpdate') {
+    const st = msg.status;
+    if (st.type === 'WaitingHostConsent') {
+      overlayStageEl.textContent = 'Waiting for host user to click Accept...';
+    } else if (st.type === 'Accepted') {
+      session.connected = true;
+      session.permissions = msg.permissions;
+      session.monitors = msg.monitors || [];
+      const primary = session.monitors.find((m) => m.isPrimary) || session.monitors[0];
+      session.activeMonitor = primary ? primary.index : 0;
+      sessionTitleEl.textContent = msg.hostName ? `${msg.hostName}` : formatPeerId(session.targetId);
+      overlayStageEl.textContent = 'Waiting for first video frame...';
+      saveRecent(session.targetId, msg.hostName, session.peer?.fingerprint);
+      populateMonitors();
+      initVideoDecoder();
+      sendSession({ type: 'RequestKeyframe' });
+      session.sessionPingTimer = setInterval(() => {
+        sendSession({ type: 'Ping', tsMs: Date.now() });
+      }, 2000);
+    } else if (st.type === 'Denied') {
+      teardownSession(`Connection denied: ${st.reason}`);
+    } else if (st.type === 'InvalidCredentials') {
+      teardownSession('Invalid password / OTP');
+    } else if (st.type === 'RateLimited') {
+      teardownSession(`Too many attempts. Retry in ${st.retryAfterSecs}s`);
+    }
+  } else if (msg.type === 'VideoFrame') {
+    handleVideoFrame(msg.packet);
+  } else if (msg.type === 'Pong') {
+    const rtt = Math.max(0, Date.now() - msg.tsMs);
+    session.lastRtt = rtt;
+  } else if (msg.type === 'Chat') {
+    appendChatBubble(msg.chat, false);
+    if (chatDrawer.classList.contains('hidden')) {
+      session.unreadChat++;
+      chatBtn.textContent = `Chat (${session.unreadChat})`;
+    }
+  } else if (msg.type === 'Disconnect') {
+    teardownSession(msg.reason || 'Disconnected by host');
+  }
+}
+
+function populateMonitors() {
+  if (!session || session.monitors.length <= 1) {
+    monitorSelect.classList.add('hidden');
+    return;
+  }
+  monitorSelect.innerHTML = '';
+  for (const m of session.monitors) {
+    const opt = document.createElement('option');
+    opt.value = String(m.index);
+    opt.textContent = `Mon ${m.index + 1} (${m.width}x${m.height})`;
+    if (m.index === session.activeMonitor) opt.selected = true;
+    monitorSelect.appendChild(opt);
+  }
+  monitorSelect.classList.remove('hidden');
+}
+
+// ---------------- WebCodecs H.264 Annex-B Decoder ----------------
+function splitAnnexBNalus(data) {
+  const nalus = [];
+  let i = 0;
+  const starts = [];
+  while (i < data.length - 3) {
+    if (data[i] === 0 && data[i + 1] === 0) {
+      if (data[i + 2] === 1) {
+        starts.push({ sc: i, payload: i + 3 });
+        i += 3;
+        continue;
+      }
+      if (i + 3 < data.length && data[i + 2] === 0 && data[i + 3] === 1) {
+        starts.push({ sc: i, payload: i + 4 });
+        i += 4;
+        continue;
+      }
+    }
+    i++;
+  }
+  for (let k = 0; k < starts.length; k++) {
+    const end = k + 1 < starts.length ? starts[k + 1].sc : data.length;
+    nalus.push(data.subarray(starts[k].payload, end));
+  }
+  return nalus;
+}
+
+function initVideoDecoder() {
+  if (!('VideoDecoder' in window)) {
+    overlayStageEl.textContent = 'This browser does not support WebCodecs VideoDecoder (use iOS 16.4+ Safari or Chrome).';
+    return;
+  }
+  session.decoder = new VideoDecoder({
+    output: (frame) => {
+      if (!session) { frame.close(); return; }
+      overlayEl.classList.add('hidden');
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      ctx2d.drawImage(frame, 0, 0);
+      if (session.touchpadMode) drawVirtualCursor();
+      frame.close();
+
+      session.frameCount++;
+      const elapsed = performance.now() - session.fpsWindowStart;
+      if (elapsed >= 1000) {
+        const fps = Math.round((session.frameCount * 1000) / elapsed);
+        const rtt = session.lastRtt != null ? `${session.lastRtt}ms · ` : '';
+        sessionStatsEl.textContent = `${rtt}${fps} fps`;
+        session.frameCount = 0;
+        session.fpsWindowStart = performance.now();
+      }
+    },
+    error: (e) => {
+      console.warn('VideoDecoder error:', e);
+      if (session) {
+        session.decoderConfigured = false;
+        sendSession({ type: 'RequestKeyframe' });
+      }
+    },
+  });
+}
+
+function drawVirtualCursor() {
+  if (!session) return;
+  const x = session.cursorX * canvas.width;
+  const y = session.cursorY * canvas.height;
+  ctx2d.save();
+  ctx2d.beginPath();
+  ctx2d.arc(x, y, 7, 0, Math.PI * 2);
+  ctx2d.fillStyle = 'rgba(37, 99, 235, 0.85)';
+  ctx2d.fill();
+  ctx2d.lineWidth = 2;
+  ctx2d.strokeStyle = '#ffffff';
+  ctx2d.stroke();
+  ctx2d.restore();
+}
+
+function handleVideoFrame(pkt) {
+  if (!session || !session.decoder || pkt.codec !== 'H264AnnexB') return;
+  const nalus = splitAnnexBNalus(pkt.data);
+  let hasIdr = pkt.isKeyframe;
+  for (const n of nalus) {
+    if (n.length === 0) continue;
+    const ntype = n[0] & 0x1f;
+    if (ntype === 7) session.sps = new Uint8Array(n);
+    else if (ntype === 8) session.pps = new Uint8Array(n);
+    else if (ntype === 5) hasIdr = true;
+  }
+
+  if (!session.decoderConfigured) {
+    if (!hasIdr) return;
+    let codecStr = 'avc1.42E01E';
+    if (session.sps && session.sps.length >= 4) {
+      const p = session.sps[1].toString(16).padStart(2, '0');
+      const c = session.sps[2].toString(16).padStart(2, '0');
+      const l = session.sps[3].toString(16).padStart(2, '0');
+      codecStr = `avc1.${p}${c}${l}`;
+    }
+    session.decoder.configure({ codec: codecStr, optimizeForLatency: true });
+    session.decoderConfigured = true;
+  }
+
+  try {
+    session.decoder.decode(new EncodedVideoChunk({
+      type: hasIdr ? 'key' : 'delta',
+      timestamp: pkt.timestampMs * 1000,
+      data: pkt.data,
+    }));
+  } catch (e) {
+    console.warn('decode skip', e);
+  }
+}
+
+// ---------------- Mobile Touchpad & Direct Touch ----------------
+let activeTouches = new Map();
+let touchMoved = false;
+let touchStartTime = 0;
+let lastTwoFingerY = null;
+
+canvas.addEventListener('touchstart', (e) => {
+  if (!session || !session.connected || !session.permissions.allowInput) return;
+  e.preventDefault();
+  touchMoved = false;
+  touchStartTime = performance.now();
+  for (const t of e.changedTouches) {
+    activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+  }
+  if (activeTouches.size === 2) {
+    const pts = Array.from(activeTouches.values());
+    lastTwoFingerY = (pts[0].y + pts[1].y) / 2;
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+  if (!session || !session.connected || !session.permissions.allowInput) return;
+  e.preventDefault();
+  if (activeTouches.size === 1) {
+    const t = e.changedTouches[0];
+    const prev = activeTouches.get(t.identifier);
+    if (!prev) return;
+    const dx = t.clientX - prev.x;
+    const dy = t.clientY - prev.y;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) touchMoved = true;
+    activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+
+    const rect = canvas.getBoundingClientRect();
+    if (session.touchpadMode) {
+      session.cursorX = Math.min(1, Math.max(0, session.cursorX + (dx / Math.max(1, rect.width)) * 1.35));
+      session.cursorY = Math.min(1, Math.max(0, session.cursorY + (dy / Math.max(1, rect.height)) * 1.35));
+    } else {
+      session.cursorX = Math.min(1, Math.max(0, (t.clientX - rect.left) / Math.max(1, rect.width)));
+      session.cursorY = Math.min(1, Math.max(0, (t.clientY - rect.top) / Math.max(1, rect.height)));
+    }
+    sendSession({
+      type: 'Input',
+      event: { type: 'MouseMove', xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor },
+    });
+  } else if (activeTouches.size === 2) {
+    for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+    const pts = Array.from(activeTouches.values());
+    const avgY = (pts[0].y + pts[1].y) / 2;
+    if (lastTwoFingerY != null) {
+      const dy = avgY - lastTwoFingerY;
+      if (Math.abs(dy) > 4) {
+        touchMoved = true;
+        sendSession({ type: 'Input', event: { type: 'MouseWheel', deltaX: 0, deltaY: Math.round(dy * 2) } });
+        lastTwoFingerY = avgY;
+      }
+    }
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchend', (e) => {
+  if (!session || !session.connected || !session.permissions.allowInput) return;
+  e.preventDefault();
+  const countBefore = activeTouches.size;
+  const elapsed = performance.now() - touchStartTime;
+  const t0 = e.changedTouches[0];
+  if (!touchMoved && elapsed < 300) {
+    if (countBefore === 1) {
+      if (!session.touchpadMode && t0) {
+        const rect = canvas.getBoundingClientRect();
+        session.cursorX = Math.min(1, Math.max(0, (t0.clientX - rect.left) / Math.max(1, rect.width)));
+        session.cursorY = Math.min(1, Math.max(0, (t0.clientY - rect.top) / Math.max(1, rect.height)));
+      }
+      sendClick('Left');
+    } else if (countBefore === 2) {
+      sendClick('Right');
+    }
+  }
+  for (const t of e.changedTouches) activeTouches.delete(t.identifier);
+  if (activeTouches.size < 2) lastTwoFingerY = null;
+}, { passive: false });
+
+// Also support desktop browser mouse testing
+canvas.addEventListener('mousemove', (e) => {
+  if (!session || !session.connected || !session.permissions.allowInput || session.touchpadMode) return;
+  const rect = canvas.getBoundingClientRect();
+  session.cursorX = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  session.cursorY = Math.min(1, Math.max(0, (e.clientY - rect.top) / Math.max(1, rect.height)));
+  sendSession({ type: 'Input', event: { type: 'MouseMove', xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor } });
+});
+canvas.addEventListener('mousedown', (e) => {
+  if (!session || !session.connected || !session.permissions.allowInput) return;
+  const btn = e.button === 2 ? 'Right' : e.button === 1 ? 'Middle' : 'Left';
+  sendSession({ type: 'Input', event: { type: 'MouseButton', button: btn, pressed: true, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor } });
+});
+canvas.addEventListener('mouseup', (e) => {
+  if (!session || !session.connected || !session.permissions.allowInput) return;
+  const btn = e.button === 2 ? 'Right' : e.button === 1 ? 'Middle' : 'Left';
+  sendSession({ type: 'Input', event: { type: 'MouseButton', button: btn, pressed: false, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor } });
+});
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+function sendClick(button) {
+  if (!session) return;
+  sendSession({ type: 'Input', event: { type: 'MouseButton', button, pressed: true, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor } });
+  sendSession({ type: 'Input', event: { type: 'MouseButton', button, pressed: false, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor } });
+}
+
+function sendVk(vk, extended = false) {
+  sendSession({ type: 'Input', event: { type: 'Key', vk, scanCode: 0, extended, pressed: true } });
+  sendSession({ type: 'Input', event: { type: 'Key', vk, scanCode: 0, extended, pressed: false } });
+}
+
+// ---------------- UI Events ----------------
+connectForm.onsubmit = (e) => {
+  e.preventDefault();
+  const pid = parsePeerId(remoteIdInput.value);
+  if (!pid) {
+    showConnectError('Please enter a valid 9-digit DeskControl ID.');
+    return;
+  }
+  startConnect(pid);
+};
+
+refreshPresenceBtn.onclick = checkRecentPresence;
+cancelConnectBtn.onclick = () => teardownSession(null);
+disconnectBtn.onclick = () => teardownSession(null);
+
+modeBtn.onclick = () => {
+  if (!session) return;
+  session.touchpadMode = !session.touchpadMode;
+  modeBtn.textContent = session.touchpadMode ? 'Touchpad' : 'Direct';
+};
+
+monitorSelect.onchange = () => {
+  if (!session) return;
+  session.activeMonitor = Number(monitorSelect.value);
+  sendSession({ type: 'SelectMonitor', monitorIndex: session.activeMonitor });
+};
+
+kbdBtn.onclick = () => {
+  kbdInput.value = '';
+  kbdInput.focus();
+};
+
+kbdInput.addEventListener('input', () => {
+  if (!session || !session.connected || !kbdInput.value) return;
+  sendSession({ type: 'Input', event: { type: 'UnicodeText', text: kbdInput.value } });
+  kbdInput.value = '';
+});
+
+kbdInput.addEventListener('keydown', (e) => {
+  if (!session || !session.connected) return;
+  if (e.key === 'Backspace') { sendVk(0x08); e.preventDefault(); }
+  else if (e.key === 'Enter') { sendVk(0x0D); e.preventDefault(); }
+  else if (e.key === 'Escape') { sendVk(0x1B); e.preventDefault(); }
+  else if (e.key === 'Tab') { sendVk(0x09); e.preventDefault(); }
+});
+
+document.querySelectorAll('.key-chip[data-vk]').forEach((btn) => {
+  btn.onclick = () => {
+    if (!session || !session.connected) return;
+    sendVk(Number(btn.dataset.vk), btn.dataset.ext === '1');
+  };
+});
+
+document.getElementById('cad-btn').onclick = () => {
+  if (session && session.connected) sendSession({ type: 'SendCtrlAltDel' });
+};
+document.getElementById('right-click-btn').onclick = () => {
+  if (session && session.connected) sendClick('Right');
+};
+
+chatBtn.onclick = () => {
+  chatDrawer.classList.toggle('hidden');
+  if (!chatDrawer.classList.contains('hidden') && session) {
+    session.unreadChat = 0;
+    chatBtn.textContent = 'Chat';
+  }
+};
+closeChatBtn.onclick = () => chatDrawer.classList.add('hidden');
+
+chatForm.onsubmit = (e) => {
+  e.preventDefault();
+  const txt = chatInput.value.trim();
+  if (!txt || !session || !session.connected) return;
+  const chat = { id: session.nextChatId++, senderName: 'Mobile PWA', text: txt, timestampMs: Date.now() };
+  appendChatBubble(chat, true);
+  sendSession({ type: 'Chat', chat });
+  chatInput.value = '';
+};
+
+function appendChatBubble(chat, isOwn) {
+  const div = document.createElement('div');
+  div.className = `bubble ${isOwn ? 'own' : 'remote'}`;
+  const t = new Date(chat.timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  div.innerHTML = `<div class="bubble-meta">${escapeHtml(chat.senderName)} · ${t}</div><div>${escapeHtml(chat.text)}</div>`;
+  chatMessagesEl.appendChild(div);
+  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+}
+
+renderRecent();
+connectRelay();

@@ -9,6 +9,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/rdesk-core ./crates/rdesk-core
 COPY crates/rdesk-relay ./crates/rdesk-relay
 COPY crates/rdesk-app/Cargo.toml ./crates/rdesk-app/Cargo.toml
+COPY pwa ./pwa
 
 # Provide minimal stub for workspace member rdesk-app (not built here)
 RUN mkdir -p crates/rdesk-app/src && echo "fn main() {}" > crates/rdesk-app/src/main.rs
