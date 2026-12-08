@@ -1,5 +1,6 @@
 import {
   generateIdentity,
+  identityFromParts,
   signRegistration,
   sha256,
   NoiseXXInitiator,
@@ -7,6 +8,8 @@ import {
 import { encodeVersioned, decodeVersioned } from './protocol.js';
 
 const STORAGE_RECENT = 'deskcontrol_pwa_recent_v1';
+const STORAGE_IDENTITY = 'deskcontrol_pwa_identity_v1';
+const STORAGE_CREDS = 'deskcontrol_pwa_creds_v1';
 const STORAGE_UNATTENDED_NOTE = 'DeskControl Mobile';
 
 // Register Service Worker with immediate update + auto-reload on new version
@@ -85,8 +88,54 @@ const chatMessagesEl = document.getElementById('chat-messages');
 const chatForm = document.getElementById('chat-form');
 const chatInput = document.getElementById('chat-input');
 
-const identity = generateIdentity();
+function loadOrCreateIdentity() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_IDENTITY) || 'null');
+    if (raw && Array.isArray(raw.edSeed) && Array.isArray(raw.xPriv) && typeof raw.idSalt === 'number') {
+      return identityFromParts(new Uint8Array(raw.edSeed), new Uint8Array(raw.xPriv), raw.idSalt);
+    }
+  } catch {}
+  const id = generateIdentity();
+  try {
+    localStorage.setItem(STORAGE_IDENTITY, JSON.stringify({
+      edSeed: Array.from(id.edSeed),
+      xPriv: Array.from(id.xPriv),
+      idSalt: id.idSalt,
+    }));
+  } catch {}
+  return id;
+}
+
+function loadSavedCreds() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_CREDS) || '{}'); } catch { return {}; }
+}
+
+function savePeerCreds(peerId, password, unattended) {
+  const all = loadSavedCreds();
+  all.lastPeerId = peerId;
+  if (unattended && password) {
+    all[String(peerId)] = { password, unattended: true };
+  } else {
+    all[String(peerId)] = { password: '', unattended: !!unattended };
+  }
+  localStorage.setItem(STORAGE_CREDS, JSON.stringify(all));
+}
+
+const identity = loadOrCreateIdentity();
 myPeerIdEl.textContent = formatPeerId(identity.peerId);
+
+// Restore last target ID & saved Unattended credentials on reopen
+(() => {
+  const all = loadSavedCreds();
+  if (all.lastPeerId) {
+    remoteIdInput.value = formatPeerId(all.lastPeerId);
+    const saved = all[String(all.lastPeerId)];
+    if (saved) {
+      unattendedChk.checked = !!saved.unattended;
+      if (saved.unattended && saved.password) remotePwInput.value = saved.password;
+    }
+  }
+})();
 
 let ws = null;
 let relayOnline = false;
@@ -148,6 +197,11 @@ function renderRecent() {
     `;
     row.querySelector('button').onclick = () => {
       remoteIdInput.value = formatPeerId(p.peerId);
+      const saved = loadSavedCreds()[String(p.peerId)];
+      if (saved && saved.unattended && saved.password) {
+        unattendedChk.checked = true;
+        remotePwInput.value = saved.password;
+      }
       startConnect(p.peerId);
     };
     recentListEl.appendChild(row);
@@ -412,6 +466,7 @@ function handleSessionMessage(msg) {
       sessionTitleEl.textContent = msg.hostName ? `${msg.hostName}` : formatPeerId(session.targetId);
       overlayStageEl.textContent = 'Waiting for first video frame...';
       saveRecent(session.targetId, msg.hostName, session.peer?.fingerprint);
+      savePeerCreds(session.targetId, remotePwInput.value.trim(), unattendedChk.checked);
       populateMonitors();
       initVideoDecoder();
       sendSession({ type: 'RequestKeyframe' });

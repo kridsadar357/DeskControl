@@ -378,6 +378,7 @@ pub struct PendingReconnect {
 
 pub struct RdeskApp {
     rt: tokio::runtime::Handle,
+    egui_ctx: egui::Context,
     data_dir: PathBuf,
     identity: IdentityKeys,
     config: AppConfig,
@@ -445,6 +446,10 @@ pub struct RdeskApp {
     pending_reconnect: Option<PendingReconnect>,
     service_status_cache: Option<(Instant, bool, bool)>,
     service_active: bool,
+    service_ipc_tx: mpsc::UnboundedSender<HostEvent>,
+    service_ipc_rx: mpsc::UnboundedReceiver<HostEvent>,
+    service_ipc_cmd_tx: Option<mpsc::UnboundedSender<crate::service::HostAgentCmdMsg>>,
+    service_ipc_task: Option<tokio::task::JoinHandle<()>>,
     tray_rx: Option<std_mpsc::Receiver<TrayAction>>,
     allow_quit: bool,
     self_update_tx: mpsc::UnboundedSender<Result<bool, String>>,
@@ -476,6 +481,7 @@ impl RdeskApp {
 
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (self_update_tx, self_update_rx) = mpsc::unbounded_channel();
+        let (service_ipc_tx, service_ipc_rx) = mpsc::unbounded_channel();
         if config.check_updates {
             let url = config.update_manifest_url.clone();
             let tx = update_tx.clone();
@@ -489,6 +495,7 @@ impl RdeskApp {
 
         Self {
             rt,
+            egui_ctx: ctx,
             settings_relay_url: config.relay_url.clone(),
             settings_direct_port: config.direct_tcp_port.to_string(),
             settings_device_name: config.device_name.clone(),
@@ -544,6 +551,10 @@ impl RdeskApp {
             pending_reconnect: None,
             service_status_cache: None,
             service_active: false,
+            service_ipc_tx,
+            service_ipc_rx,
+            service_ipc_cmd_tx: None,
+            service_ipc_task: None,
             tray_rx: None,
             allow_quit: false,
             self_update_tx,
@@ -559,6 +570,144 @@ impl RdeskApp {
     ) {
         self.tray_rx = Some(tray_rx);
         self.service_active = service_active;
+        self.sync_service_ipc();
+    }
+
+    fn sync_service_ipc(&mut self) {
+        if self.service_active {
+            if self.service_ipc_task.is_some() {
+                return;
+            }
+            let (cmd_tx, mut cmd_rx) =
+                mpsc::unbounded_channel::<crate::service::HostAgentCmdMsg>();
+            let ev_tx = self.service_ipc_tx.clone();
+            let ctx_c = self.egui_ctx.clone();
+            let handle = self.rt.spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::net::TcpStream;
+                loop {
+                    if let Ok(stream) = TcpStream::connect(crate::service::HOST_AGENT_IPC_ADDR).await
+                    {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut lines = BufReader::new(read_half).lines();
+                        loop {
+                            tokio::select! {
+                                line_res = lines.next_line() => {
+                                    match line_res {
+                                        Ok(Some(line)) => {
+                                            if let Ok(msg) = serde_json::from_str::<crate::service::HostAgentEventMsg>(&line) {
+                                                let ev = match msg {
+                                                    crate::service::HostAgentEventMsg::ConsentRequested(r) => HostEvent::ConsentRequested(r),
+                                                    crate::service::HostAgentEventMsg::SessionStarted(info) => HostEvent::SessionStarted(info),
+                                                    crate::service::HostAgentEventMsg::SessionEnded { session_id, reason } => HostEvent::SessionEnded { session_id, reason },
+                                                    crate::service::HostAgentEventMsg::Chat { session_id, chat } => HostEvent::SessionMessage {
+                                                        session_id,
+                                                        msg: SessionMessage::Chat(chat),
+                                                    },
+                                                };
+                                                if ev_tx.send(ev).is_err() {
+                                                    return;
+                                                }
+                                                ctx_c.request_repaint();
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                cmd_opt = cmd_rx.recv() => {
+                                    let Some(cmd) = cmd_opt else { return; };
+                                    if let Ok(mut json) = serde_json::to_string(&cmd) {
+                                        json.push('\n');
+                                        if write_half.write_all(json.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+            self.service_ipc_cmd_tx = Some(cmd_tx);
+            self.service_ipc_task = Some(handle);
+        } else {
+            if let Some(h) = self.service_ipc_task.take() {
+                h.abort();
+            }
+            self.service_ipc_cmd_tx = None;
+        }
+    }
+
+    fn handle_host_event(&mut self, ev: HostEvent, ctx: &egui::Context) {
+        match ev {
+            HostEvent::RelayStatusChanged(st) => {
+                self.relay_status = st;
+                self.last_presence_check = Instant::now() - Duration::from_secs(10);
+            }
+            HostEvent::ServiceHostMode(active) => {
+                self.service_active = active;
+                self.sync_service_ipc();
+            }
+            HostEvent::PeersStatus(online) => {
+                self.online_peers = online.into_iter().collect();
+            }
+            HostEvent::OtpRotated(new_otp) => {
+                self.otp = new_otp;
+            }
+            HostEvent::ConsentRequested(req) => {
+                if !self
+                    .pending_consents
+                    .iter()
+                    .any(|r| r.session_id == req.session_id)
+                {
+                    self.consent_permissions
+                        .insert(req.session_id, req.requested_permissions);
+                    self.pending_consents.push(req);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                }
+            }
+            HostEvent::SessionStarted(info) => {
+                if !self
+                    .active_host_sessions
+                    .iter()
+                    .any(|s| s.session_id == info.session_id)
+                {
+                    self.active_host_sessions.push(info);
+                }
+            }
+            HostEvent::SessionEnded { session_id, .. } => {
+                self.active_host_sessions
+                    .retain(|s| s.session_id != session_id);
+                self.pending_consents
+                    .retain(|r| r.session_id != session_id);
+                self.consent_permissions.remove(&session_id);
+                self.host_chats.remove(&session_id);
+                self.host_chat_drafts.remove(&session_id);
+                self.host_chat_unread.remove(&session_id);
+                if self.open_host_chat == Some(session_id) {
+                    self.open_host_chat = None;
+                }
+            }
+            HostEvent::SessionMessage { session_id, msg } => {
+                if let SessionMessage::Chat(c) = msg {
+                    let list = self.host_chats.entry(session_id).or_default();
+                    let already = list.iter().any(|m| {
+                        m.id == c.id
+                            && m.sender_name == c.sender_name
+                            && m.timestamp_ms == c.timestamp_ms
+                    });
+                    if !already {
+                        list.push(c);
+                        if self.open_host_chat != Some(session_id) {
+                            *self.host_chat_unread.entry(session_id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_initial_remote_id(&mut self, id: String) {
@@ -624,53 +773,10 @@ impl RdeskApp {
         }
 
         while let Ok(ev) = self.host_rx.try_recv() {
-            match ev {
-                HostEvent::RelayStatusChanged(st) => {
-                    self.relay_status = st;
-                    self.last_presence_check = Instant::now() - Duration::from_secs(10);
-                }
-                HostEvent::ServiceHostMode(active) => {
-                    self.service_active = active;
-                }
-                HostEvent::PeersStatus(online) => {
-                    self.online_peers = online.into_iter().collect();
-                }
-                HostEvent::OtpRotated(new_otp) => {
-                    self.otp = new_otp;
-                }
-                HostEvent::ConsentRequested(req) => {
-                    self.consent_permissions
-                        .insert(req.session_id, req.requested_permissions);
-                    self.pending_consents.push(req);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Informational,
-                    ));
-                }
-                HostEvent::SessionStarted(info) => {
-                    self.active_host_sessions.push(info);
-                }
-                HostEvent::SessionEnded { session_id, .. } => {
-                    self.active_host_sessions
-                        .retain(|s| s.session_id != session_id);
-                    self.pending_consents
-                        .retain(|r| r.session_id != session_id);
-                    self.consent_permissions.remove(&session_id);
-                    self.host_chats.remove(&session_id);
-                    self.host_chat_drafts.remove(&session_id);
-                    self.host_chat_unread.remove(&session_id);
-                    if self.open_host_chat == Some(session_id) {
-                        self.open_host_chat = None;
-                    }
-                }
-                HostEvent::SessionMessage { session_id, msg } => {
-                    if let SessionMessage::Chat(c) = msg {
-                        self.host_chats.entry(session_id).or_default().push(c);
-                        if self.open_host_chat != Some(session_id) {
-                            *self.host_chat_unread.entry(session_id).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
+            self.handle_host_event(ev, ctx);
+        }
+        while let Ok(ev) = self.service_ipc_rx.try_recv() {
+            self.handle_host_event(ev, ctx);
         }
 
         while let Ok(ev) = self.viewer_rx.try_recv() {
@@ -1036,7 +1142,13 @@ impl RdeskApp {
                         )
                         .fill(egui::Color32::from_rgb(220, 38, 38));
                         if ui.add_sized([158.0, 28.0], btn).clicked() {
-                            self.net.disconnect_all_host_sessions();
+                            if self.service_active {
+                                if let Some(tx) = &self.service_ipc_cmd_tx {
+                                    let _ = tx.send(crate::service::HostAgentCmdMsg::DisconnectAll);
+                                }
+                            } else {
+                                self.net.disconnect_all_host_sessions();
+                            }
                         }
                         if let Some(first) = self.active_host_sessions.first() {
                             let unread = self
@@ -1124,7 +1236,16 @@ impl RdeskApp {
             };
             self.host_next_chat_id += 1;
             self.host_chats.entry(sid).or_default().push(chat.clone());
-            self.net.send_host_message(sid, SessionMessage::Chat(chat));
+            if self.service_active {
+                if let Some(tx) = &self.service_ipc_cmd_tx {
+                    let _ = tx.send(crate::service::HostAgentCmdMsg::SendChat {
+                        session_id: sid,
+                        chat,
+                    });
+                }
+            } else {
+                self.net.send_host_message(sid, SessionMessage::Chat(chat));
+            }
         }
         if !open {
             self.open_host_chat = None;
@@ -1268,15 +1389,31 @@ impl RdeskApp {
                 .remove(&req.session_id)
                 .unwrap_or(req.requested_permissions);
             self.pending_consents.remove(0);
-            self.net
-                .respond_consent(req.session_id, ConsentDecision::Accept(perms));
+            if self.service_active {
+                if let Some(tx) = &self.service_ipc_cmd_tx {
+                    let _ = tx.send(crate::service::HostAgentCmdMsg::RespondConsent {
+                        session_id: req.session_id,
+                        decision: ConsentDecision::Accept(perms),
+                    });
+                }
+            } else {
+                self.net
+                    .respond_consent(req.session_id, ConsentDecision::Accept(perms));
+            }
         } else if denied {
             self.consent_permissions.remove(&req.session_id);
             self.pending_consents.remove(0);
-            self.net.respond_consent(
-                req.session_id,
-                ConsentDecision::Deny("rejected by host user".into()),
-            );
+            let decision = ConsentDecision::Deny("rejected by host user".into());
+            if self.service_active {
+                if let Some(tx) = &self.service_ipc_cmd_tx {
+                    let _ = tx.send(crate::service::HostAgentCmdMsg::RespondConsent {
+                        session_id: req.session_id,
+                        decision,
+                    });
+                }
+            } else {
+                self.net.respond_consent(req.session_id, decision);
+            }
         }
     }
 

@@ -2,6 +2,35 @@ use std::path::Path;
 
 use anyhow::Result;
 
+pub const HOST_AGENT_IPC_ADDR: &str = "127.0.0.1:7486";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum HostAgentEventMsg {
+    ConsentRequested(crate::net::PendingConsentRequest),
+    SessionStarted(crate::net::ActiveHostSessionInfo),
+    SessionEnded {
+        session_id: u64,
+        reason: String,
+    },
+    Chat {
+        session_id: u64,
+        chat: rdesk_core::protocol::ChatMessage,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum HostAgentCmdMsg {
+    SendChat {
+        session_id: u64,
+        chat: rdesk_core::protocol::ChatMessage,
+    },
+    RespondConsent {
+        session_id: u64,
+        decision: crate::net::ConsentDecision,
+    },
+    DisconnectAll,
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -243,6 +272,10 @@ mod win_impl {
             .build()?;
 
         rt.block_on(async move {
+            use std::collections::HashMap;
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpListener;
+
             let (host_tx, mut host_rx) = mpsc::unbounded_channel();
             let (viewer_tx, _viewer_rx) = mpsc::unbounded_channel();
             let net = crate::net::spawn_network_engine(
@@ -254,17 +287,165 @@ mod win_impl {
                 viewer_tx,
                 Arc::new(|| {}),
             );
-            tracing::info!("rdesk host-agent running in session (service mode)");
-            while let Some(ev) = host_rx.recv().await {
-                if let crate::net::HostEvent::ConsentRequested(req) = ev {
-                    // Security requirement: headless service without desktop consent UI never auto-accepts attended mode
-                    net.respond_consent(
-                        req.session_id,
-                        crate::net::ConsentDecision::Deny(
-                            "unattended password required when no desktop user session is active"
-                                .into(),
-                        ),
+
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<HostAgentCmdMsg>();
+            let (conn_tx, mut conn_rx) =
+                mpsc::unbounded_channel::<mpsc::UnboundedSender<HostAgentEventMsg>>();
+
+            match TcpListener::bind(HOST_AGENT_IPC_ADDR).await {
+                Ok(listener) => {
+                    tracing::info!("rdesk host-agent IPC listening on {}", HOST_AGENT_IPC_ADDR);
+                    tokio::spawn(async move {
+                        while let Ok((stream, _)) = listener.accept().await {
+                            let (read_half, mut write_half) = stream.into_split();
+                            let (ev_tx, mut ev_rx) =
+                                mpsc::unbounded_channel::<HostAgentEventMsg>();
+                            if conn_tx.send(ev_tx).is_err() {
+                                break;
+                            }
+                            tokio::spawn(async move {
+                                while let Some(msg) = ev_rx.recv().await {
+                                    if let Ok(mut line) = serde_json::to_string(&msg) {
+                                        line.push('\n');
+                                        if write_half.write_all(line.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            let cmd_tx_c = cmd_tx.clone();
+                            tokio::spawn(async move {
+                                let mut lines = BufReader::new(read_half).lines();
+                                while let Ok(Some(line)) = lines.next_line().await {
+                                    if let Ok(cmd) = serde_json::from_str::<HostAgentCmdMsg>(&line) {
+                                        if cmd_tx_c.send(cmd).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to bind host-agent IPC on {}: {:#}",
+                        HOST_AGENT_IPC_ADDR,
+                        e
                     );
+                }
+            }
+
+            let mut active_sessions: Vec<crate::net::ActiveHostSessionInfo> = Vec::new();
+            let mut session_chats: HashMap<u64, Vec<rdesk_core::protocol::ChatMessage>> =
+                HashMap::new();
+            let mut gui_clients: Vec<mpsc::UnboundedSender<HostAgentEventMsg>> = Vec::new();
+
+            let broadcast =
+                |clients: &mut Vec<mpsc::UnboundedSender<HostAgentEventMsg>>,
+                 msg: HostAgentEventMsg| {
+                    clients.retain(|tx| tx.send(msg.clone()).is_ok());
+                };
+
+            tracing::info!("rdesk host-agent running in session (service mode)");
+            loop {
+                tokio::select! {
+                    maybe_ev = host_rx.recv() => {
+                        let Some(ev) = maybe_ev else { break; };
+                        match ev {
+                            crate::net::HostEvent::ConsentRequested(req) => {
+                                gui_clients.retain(|tx| !tx.is_closed());
+                                if gui_clients.is_empty() {
+                                    // Security requirement: headless service without desktop consent UI never auto-accepts attended mode
+                                    net.respond_consent(
+                                        req.session_id,
+                                        crate::net::ConsentDecision::Deny(
+                                            "unattended password required when no desktop user session is active"
+                                                .into(),
+                                        ),
+                                    );
+                                } else {
+                                    broadcast(&mut gui_clients, HostAgentEventMsg::ConsentRequested(req));
+                                }
+                            }
+                            crate::net::HostEvent::SessionStarted(info) => {
+                                if !active_sessions.iter().any(|s| s.session_id == info.session_id) {
+                                    active_sessions.push(info.clone());
+                                }
+                                broadcast(&mut gui_clients, HostAgentEventMsg::SessionStarted(info));
+                            }
+                            crate::net::HostEvent::SessionEnded { session_id, reason } => {
+                                active_sessions.retain(|s| s.session_id != session_id);
+                                session_chats.remove(&session_id);
+                                broadcast(
+                                    &mut gui_clients,
+                                    HostAgentEventMsg::SessionEnded { session_id, reason },
+                                );
+                            }
+                            crate::net::HostEvent::SessionMessage { session_id, msg } => {
+                                if let rdesk_core::protocol::SessionMessage::Chat(chat) = msg {
+                                    let entry = session_chats.entry(session_id).or_default();
+                                    entry.push(chat.clone());
+                                    if entry.len() > 200 {
+                                        let drain_n = entry.len() - 200;
+                                        entry.drain(0..drain_n);
+                                    }
+                                    broadcast(&mut gui_clients, HostAgentEventMsg::Chat { session_id, chat });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(new_tx) = conn_rx.recv() => {
+                        let mut ok = true;
+                        for info in &active_sessions {
+                            if new_tx.send(HostAgentEventMsg::SessionStarted(info.clone())).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            for (sid, chats) in &session_chats {
+                                for chat in chats {
+                                    if new_tx.send(HostAgentEventMsg::Chat {
+                                        session_id: *sid,
+                                        chat: chat.clone(),
+                                    }).is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            gui_clients.push(new_tx);
+                        }
+                    }
+                    Some(cmd) = cmd_rx.recv() => {
+                        match cmd {
+                            HostAgentCmdMsg::SendChat { session_id, chat } => {
+                                let entry = session_chats.entry(session_id).or_default();
+                                entry.push(chat.clone());
+                                if entry.len() > 200 {
+                                    let drain_n = entry.len() - 200;
+                                    entry.drain(0..drain_n);
+                                }
+                                net.send_host_message(
+                                    session_id,
+                                    rdesk_core::protocol::SessionMessage::Chat(chat),
+                                );
+                            }
+                            HostAgentCmdMsg::RespondConsent { session_id, decision } => {
+                                net.respond_consent(session_id, decision);
+                            }
+                            HostAgentCmdMsg::DisconnectAll => {
+                                net.disconnect_all_host_sessions();
+                            }
+                        }
+                    }
                 }
             }
         });

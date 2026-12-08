@@ -9,10 +9,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/rdesk-core ./crates/rdesk-core
 COPY crates/rdesk-relay ./crates/rdesk-relay
 COPY crates/rdesk-app/Cargo.toml ./crates/rdesk-app/Cargo.toml
+COPY crates/rdesk-mobile-ffi/Cargo.toml ./crates/rdesk-mobile-ffi/Cargo.toml
 COPY pwa ./pwa
 
-# Provide minimal stub for workspace member rdesk-app (not built here)
-RUN mkdir -p crates/rdesk-app/src && echo "fn main() {}" > crates/rdesk-app/src/main.rs
+# Provide minimal stubs for workspace members not built here
+RUN mkdir -p crates/rdesk-app/src crates/rdesk-mobile-ffi/src && \
+    echo "fn main() {}" > crates/rdesk-app/src/main.rs && \
+    echo "" > crates/rdesk-mobile-ffi/src/lib.rs
 
 RUN cargo build --release --locked -p rdesk-relay && \
     strip /app/target/release/rdesk-relay

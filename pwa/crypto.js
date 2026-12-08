@@ -546,12 +546,17 @@ export function sessionSasCode(handshakeHash) {
 
 export function generateIdentity() {
   const edSeed = randomBytes(32);
-  const edPub = ed25519PublicKey(edSeed);
   const xPriv = randomBytes(32);
-  xPriv[0] &= 248; xPriv[31] &= 127; xPriv[31] |= 64;
-  const xPub = x25519PublicKey(xPriv);
   const saltBytes = randomBytes(4);
   const idSalt = new DataView(saltBytes.buffer).getUint32(0, true);
+  return identityFromParts(edSeed, xPriv, idSalt);
+}
+
+export function identityFromParts(edSeed, xPrivIn, idSalt) {
+  const edPub = ed25519PublicKey(edSeed);
+  const xPriv = new Uint8Array(xPrivIn);
+  xPriv[0] &= 248; xPriv[31] &= 127; xPriv[31] |= 64;
+  const xPub = x25519PublicKey(xPriv);
   const peerId = derivePeerId(edPub, idSalt);
   return { edSeed, edPub, xPriv, xPub, idSalt, peerId };
 }

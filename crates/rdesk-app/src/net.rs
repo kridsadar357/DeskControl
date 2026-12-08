@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransportKind {
     DirectLanTcp,
     DirectUdpPunch,
@@ -46,7 +46,7 @@ pub enum RelayStatus {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PendingConsentRequest {
     pub session_id: u64,
     pub peer_id: PeerId,
@@ -58,7 +58,7 @@ pub struct PendingConsentRequest {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActiveHostSessionInfo {
     pub session_id: u64,
     pub peer_id: PeerId,
@@ -113,6 +113,7 @@ pub enum HostEvent {
     SessionMessage { session_id: u64, msg: SessionMessage },
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ConsentDecision {
     Accept(SessionPermissions),
     Deny(String),
