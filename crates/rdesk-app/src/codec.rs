@@ -370,6 +370,8 @@ fn contains_idr_nal(annex_b: &[u8]) -> bool {
 enum EncoderBackend {
     #[cfg(windows)]
     MediaFoundationHw(mf_hw::MfH264Encoder),
+    #[cfg(target_os = "macos")]
+    VideoToolbox(crate::vt_encoder::VtH264Encoder),
     OpenH264(OhEncoder),
 }
 
@@ -413,6 +415,16 @@ impl VideoEncoder {
                 return Ok(EncoderBackend::MediaFoundationHw(mf));
             }
         }
+        #[cfg(target_os = "macos")]
+        if prefer_hw {
+            match crate::vt_encoder::VtH264Encoder::try_new(width, height, fps, bitrate_kbps) {
+                Ok(vt) => {
+                    tracing::info!("using VideoToolbox hardware H.264 encoder ({width}x{height})");
+                    return Ok(EncoderBackend::VideoToolbox(vt));
+                }
+                Err(e) => tracing::warn!("VideoToolbox unavailable ({e:#}); using OpenH264"),
+            }
+        }
         let cfg = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
             .profile(Profile::Baseline)
@@ -434,6 +446,8 @@ impl VideoEncoder {
         match self.backend {
             #[cfg(windows)]
             EncoderBackend::MediaFoundationHw(_) => "H.264 HW (MF)",
+            #[cfg(target_os = "macos")]
+            EncoderBackend::VideoToolbox(_) => "H.264 HW (VideoToolbox)",
             EncoderBackend::OpenH264(_) => "H.264 SW (OpenH264)",
         }
     }
@@ -453,6 +467,8 @@ impl VideoEncoder {
         match &mut self.backend {
             #[cfg(windows)]
             EncoderBackend::MediaFoundationHw(mf) => mf.set_bitrate_kbps(kbps),
+            #[cfg(target_os = "macos")]
+            EncoderBackend::VideoToolbox(vt) => vt.set_rate(fps, kbps),
             EncoderBackend::OpenH264(_) => {
                 if let Ok(b) = Self::create_backend(self.width, self.height, fps, kbps, false) {
                     self.backend = b;
@@ -492,6 +508,29 @@ impl VideoEncoder {
                 Ok(_) => return Ok(None),
                 Err(e) => {
                     tracing::warn!("Media Foundation HW encode failed ({e:#}), falling back to OpenH264");
+                    self.prefer_hw = false;
+                    self.backend = Self::create_backend(ew, eh, self.fps, self.bitrate_kbps, false)?;
+                    self.force_next_idr = true;
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let EncoderBackend::VideoToolbox(vt) = &mut self.backend {
+            match vt.encode_bgra(&aligned_bgra, self.force_next_idr) {
+                Ok(Some((data, kf))) => {
+                    self.force_next_idr = false;
+                    return Ok(Some(EncodedVideoChunk {
+                        codec: VideoCodec::H264AnnexB,
+                        width: ew,
+                        height: eh,
+                        is_keyframe: kf,
+                        data,
+                    }));
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    tracing::warn!("VideoToolbox encode failed ({e:#}), falling back to OpenH264");
                     self.prefer_hw = false;
                     self.backend = Self::create_backend(ew, eh, self.fps, self.bitrate_kbps, false)?;
                     self.force_next_idr = true;

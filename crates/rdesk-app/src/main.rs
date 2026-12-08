@@ -16,6 +16,8 @@ mod service;
 mod tray;
 mod ui;
 mod updater;
+#[cfg(target_os = "macos")]
+mod vt_encoder;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,8 +114,16 @@ fn main() -> Result<()> {
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([960.0, 660.0])
-        .with_min_inner_size([680.0, 500.0])
+        .with_min_inner_size([780.0, 560.0])
         .with_title("DeskControl");
+    #[cfg(target_os = "macos")]
+    {
+        // Unified, transparent title bar like modern Mac apps.
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
