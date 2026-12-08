@@ -747,6 +747,10 @@ fn serve_pwa_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         )),
         "/icon-192.png" => Some(("image/png", include_bytes!("../../../pwa/icon-192.png"))),
         "/icon-512.png" => Some(("image/png", include_bytes!("../../../pwa/icon-512.png"))),
+        "/beach-bg.svg" => Some((
+            "image/svg+xml; charset=utf-8",
+            include_bytes!("../../../pwa/beach-bg.svg"),
+        )),
         _ => None,
     }
 }

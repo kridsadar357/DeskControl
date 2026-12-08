@@ -12,6 +12,29 @@ const STORAGE_IDENTITY = 'deskcontrol_pwa_identity_v1';
 const STORAGE_CREDS = 'deskcontrol_pwa_creds_v1';
 const STORAGE_UNATTENDED_NOTE = 'DeskControl Mobile';
 
+let pendingAutoResume = null;
+let userDisconnected = false;
+let wakeLockSentinel = null;
+let reconnectTimer = null;
+
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator && document.visibilityState === 'visible' && !wakeLockSentinel) {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
+    }
+  } catch (_) {}
+}
+
+function releaseWakeLock() {
+  try {
+    if (wakeLockSentinel) {
+      wakeLockSentinel.release();
+      wakeLockSentinel = null;
+    }
+  } catch (_) {}
+}
+
 // Register Service Worker with immediate update + auto-reload on new version
 if ('serviceWorker' in navigator) {
   let refreshing = false;
@@ -240,6 +263,8 @@ function checkRecentPresence() {
 }
 
 function connectRelay() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   setRelayState('connecting', 'Connecting...');
   relayOnline = false;
   ws = new WebSocket(relayWsUrl());
@@ -259,7 +284,19 @@ function connectRelay() {
     setRelayState('offline', 'Offline');
     if (pingTimer) clearInterval(pingTimer);
     if (presenceTimer) clearInterval(presenceTimer);
-    setTimeout(connectRelay, 3000);
+    if (session && !userDisconnected) {
+      pendingAutoResume = session.targetId;
+      if (session.sessionPingTimer) clearInterval(session.sessionPingTimer);
+      try { if (session.decoder) session.decoder.close(); } catch {}
+      session.decoder = null;
+      session.decoderConfigured = false;
+      session.connected = false;
+      overlayEl.classList.remove('hidden');
+      overlayTitleEl.textContent = 'Reconnecting...';
+      overlayStageEl.textContent = 'Connection paused in background · Resuming...';
+    }
+    const delay = document.visibilityState === 'visible' ? 1000 : 3000;
+    reconnectTimer = setTimeout(connectRelay, delay);
   };
 
   ws.onerror = () => {
@@ -284,6 +321,11 @@ function handleRelayMessage(msg) {
     checkRecentPresence();
     pingTimer = setInterval(() => sendRelay({ type: 'Ping', tsMs: Date.now() }), 20000);
     presenceTimer = setInterval(checkRecentPresence, 10000);
+    if (pendingAutoResume != null && !userDisconnected) {
+      const tid = pendingAutoResume;
+      pendingAutoResume = null;
+      startConnect(tid, true);
+    }
   } else if (msg.type === 'PeersStatus') {
     onlinePeers = new Set(msg.online);
     renderRecent();
@@ -311,8 +353,14 @@ function handleRelayMessage(msg) {
   }
 }
 
-function startConnect(targetId) {
+function startConnect(targetId, isResume = false) {
+  userDisconnected = false;
+  if (!isResume) pendingAutoResume = null;
   if (!relayOnline) {
+    if (isResume) {
+      pendingAutoResume = targetId;
+      return;
+    }
     showConnectError('Relay is offline. Please wait...');
     return;
   }
@@ -403,6 +451,8 @@ function teardownSession(errorMsg) {
   if (totpChallengeForm) totpChallengeForm.classList.add('hidden');
   gestureHint.classList.add('hidden');
   hideKeyboard();
+  releaseWakeLock();
+  pendingAutoResume = null;
   if (errorMsg) showConnectError(errorMsg);
 }
 
@@ -492,6 +542,7 @@ function handleSessionMessage(msg) {
       savePeerCreds(session.targetId, remotePwInput.value.trim(), unattendedChk.checked);
       saveDeviceToCloud(session.targetId, msg.hostName || '', session.peer?.fingerprint || '');
       maybeShowGestureHint();
+      requestWakeLock();
       populateMonitors();
       initVideoDecoder();
       sendSession({ type: 'RequestKeyframe' });
@@ -886,8 +937,34 @@ connectForm.onsubmit = (e) => {
 };
 
 refreshPresenceBtn.onclick = checkRecentPresence;
-cancelConnectBtn.onclick = () => teardownSession(null);
-disconnectBtn.onclick = () => teardownSession(null);
+cancelConnectBtn.onclick = () => {
+  userDisconnected = true;
+  pendingAutoResume = null;
+  teardownSession(null);
+};
+disconnectBtn.onclick = () => {
+  userDisconnected = true;
+  pendingAutoResume = null;
+  teardownSession(null);
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (session) {
+    requestWakeLock();
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      pendingAutoResume = session.targetId;
+      connectRelay();
+    } else if (session.connected && relayOnline) {
+      if (!session.decoder || session.decoder.state === 'closed') {
+        initVideoDecoder();
+      }
+      sendSession({ type: 'RequestKeyframe' });
+    }
+  } else if (!relayOnline && (!ws || ws.readyState === WebSocket.CLOSED)) {
+    connectRelay();
+  }
+});
 
 togglePwBtn.onclick = () => {
   const isPw = remotePwInput.type === 'password';

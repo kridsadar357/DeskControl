@@ -1,17 +1,19 @@
 :root {
-  --bg: #09090b;
-  --surface: #111114;
-  --surface-2: #18181b;
-  --border: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text: #fafafa;
-  --muted: #a1a1aa;
-  --accent: #10b981;
-  --accent-ink: #042f2e;
-  --blue: #10b981;
-  --green: #10b981;
+  --bg: #0f2438;
+  --surface: rgba(15, 31, 48, 0.68);
+  --surface-2: rgba(12, 24, 38, 0.72);
+  --border: rgba(254, 243, 199, 0.16);
+  --border-strong: rgba(254, 243, 199, 0.28);
+  --text: #fffbeb;
+  --muted: #cbd5e1;
+  --accent: #fb923c;
+  --accent-2: #f59e0b;
+  --accent-ink: #1e1b18;
+  --teal: #2dd4bf;
+  --blue: #2dd4bf;
+  --green: #2dd4bf;
   --red: #ef4444;
-  --amber: #f59e0b;
+  --amber: #fbbf24;
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -30,28 +32,51 @@ html, body {
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
-/* Precision Console Home Shell */
+/* Tropical Sunset / Coastal Chill Home Shell */
 .home-shell {
+  position: relative;
   max-width: 520px;
   margin: 0 auto;
   min-height: 100dvh;
-  padding: calc(14px + env(safe-area-inset-top)) 16px calc(86px + env(safe-area-inset-bottom));
+  padding: calc(14px + env(safe-area-inset-top)) 16px calc(100px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  background-image:
+    linear-gradient(180deg, rgba(11, 27, 44, 0.64) 0%, rgba(15, 32, 46, 0.42) 56%, rgba(14, 20, 28, 0.58) 100%),
+    url("/beach-bg.svg");
+  background-size: cover;
+  background-position: center bottom;
+  background-attachment: fixed;
 }
 
 .topbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding-bottom: 12px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--border);
 }
 .brand-row { display: flex; align-items: center; gap: 10px; }
-.brand-mark { width: 32px; height: 32px; border-radius: 8px; }
+.sun-orb {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  color: #451a03;
+  background: radial-gradient(circle at 35% 35%, #fef3c7, #fb923c);
+  box-shadow: 0 0 18px rgba(251, 146, 60, 0.55);
+  animation: sunPulse 4s ease-in-out infinite;
+}
+@keyframes sunPulse {
+  0%, 100% { box-shadow: 0 0 14px rgba(251, 146, 60, 0.45); transform: scale(1); }
+  50% { box-shadow: 0 0 24px rgba(251, 191, 36, 0.72); transform: scale(1.04); }
+}
 .brand-name { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
-.brand-sub { font-size: 11px; color: var(--muted); }
+.brand-sub { font-size: 11px; color: #fde68a; opacity: 0.9; }
 
 .conn-badge {
   display: inline-flex;
@@ -75,8 +100,10 @@ html, body {
 
 .console-box {
   background: var(--surface);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 14px;
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -166,13 +193,14 @@ input[type="tel"], input[type="password"], input[type="text"] {
   width: 100%;
   padding: 12px 16px;
   border: none;
-  border-radius: 8px;
-  background: var(--accent);
-  color: #022c22;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #fb923c 0%, #f59e0b 100%);
+  color: #271300;
   font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.01em;
   cursor: pointer;
+  box-shadow: 0 6px 20px rgba(245, 158, 11, 0.28);
 }
 .cta-btn:active { opacity: 0.88; }
 
@@ -241,8 +269,10 @@ input[type="tel"], input[type="password"], input[type="text"] {
 
 .device-list {
   background: var(--surface);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 14px;
   overflow: hidden;
 }
 .empty-note { margin: 0; padding: 16px; text-align: center; font-size: 13px; color: var(--muted); }
@@ -297,9 +327,9 @@ input[type="tel"], input[type="password"], input[type="text"] {
   right: 0;
   bottom: 0;
   z-index: 20;
-  background: rgba(9, 9, 11, 0.92);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: rgba(12, 24, 38, 0.82);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
   border-top: 1px solid var(--border);
   padding: 6px 16px calc(8px + env(safe-area-inset-bottom));
   display: grid;
@@ -323,7 +353,7 @@ input[type="tel"], input[type="password"], input[type="text"] {
   cursor: pointer;
 }
 .nav-tab .nav-ico { font-size: 16px; line-height: 1; }
-.nav-tab.active { color: var(--accent); background: rgba(16, 185, 129, 0.08); }
+.nav-tab.active { color: #fde68a; background: rgba(251, 146, 60, 0.16); }
 
 /* Interactive 2FA Challenge */
 .totp-box {
