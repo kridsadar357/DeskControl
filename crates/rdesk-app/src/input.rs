@@ -475,7 +475,12 @@ mod win_impl {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod win_impl {
+    pub use crate::macos::{trigger_ctrl_alt_del, InputInjector};
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod win_impl {
     use super::*;
     #[derive(Default)]

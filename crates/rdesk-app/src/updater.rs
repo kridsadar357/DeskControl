@@ -286,7 +286,7 @@ pub async fn download_and_schedule_self_update(download_url: &str) -> Result<boo
             bail!("HTTP {status}");
         }
         // Only perform in-place binary replacement if payload is a Windows PE executable
-        if !body.starts_with(b"MZ") {
+        if !body.starts_with(b"MZ") || !cfg!(windows) {
             return Ok(false);
         }
         let current_exe = std::env::current_exe()?;
