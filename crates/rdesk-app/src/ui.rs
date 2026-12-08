@@ -189,6 +189,115 @@ impl ViewerVideoPipe {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Network,
+    Security,
+    Streaming,
+    Service,
+    Updates,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecentFilter {
+    All,
+    Favorites,
+}
+
+fn status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    dot_color: egui::Color32,
+    text_color: egui::Color32,
+    bg_color: egui::Color32,
+    border_color: egui::Color32,
+) {
+    egui::Frame::NONE
+        .fill(bg_color)
+        .stroke(egui::Stroke::new(1.0, border_color))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new("●").size(10.0).color(dot_color));
+                ui.label(egui::RichText::new(text).size(12.5).strong().color(text_color));
+            });
+        });
+}
+
+fn format_chat_time(timestamp_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(timestamp_ms as i64)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn render_chat_messages(ui: &mut egui::Ui, messages: &[ChatMessage], own_name: &str) {
+    if messages.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.weak("No messages yet. Say hello!");
+        });
+        return;
+    }
+
+    let max_bubble_w = (ui.available_width() * 0.78).max(160.0);
+    for m in messages {
+        let is_own = m.sender_name == own_name;
+        let time_str = format_chat_time(m.timestamp_ms);
+        let align = if is_own {
+            egui::Align::Max
+        } else {
+            egui::Align::Min
+        };
+        ui.with_layout(egui::Layout::top_down(align), |ui| {
+            ui.set_max_width(max_bubble_w);
+            let bg = if is_own {
+                egui::Color32::from_rgb(29, 78, 216)
+            } else {
+                egui::Color32::from_rgb(31, 41, 55)
+            };
+            let stroke = if is_own {
+                egui::Stroke::NONE
+            } else {
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 65, 81))
+            };
+            egui::Frame::NONE
+                .fill(bg)
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&m.sender_name)
+                                .small()
+                                .strong()
+                                .color(if is_own {
+                                    egui::Color32::from_rgb(191, 219, 254)
+                                } else {
+                                    egui::Color32::from_rgb(156, 163, 175)
+                                }),
+                        );
+                        if !time_str.is_empty() {
+                            ui.label(
+                                egui::RichText::new(time_str)
+                                    .small()
+                                    .color(if is_own {
+                                        egui::Color32::from_rgb(147, 197, 253)
+                                    } else {
+                                        egui::Color32::from_rgb(107, 114, 128)
+                                    }),
+                            );
+                        }
+                    });
+                    ui.label(egui::RichText::new(&m.text).color(egui::Color32::WHITE));
+                });
+        });
+        ui.add_space(6.0);
+    }
+}
+
 pub struct ViewerSessionState {
     pub session_id: Option<u64>,
     pub target_id: PeerId,
@@ -282,9 +391,12 @@ pub struct RdeskApp {
     // Address book / recent alias editing
     editing_alias_for: Option<PeerId>,
     alias_draft: String,
+    recent_filter: RecentFilter,
+    recent_search: String,
 
     // Settings dialog
     show_settings: bool,
+    settings_tab: SettingsTab,
     settings_relay_url: String,
     settings_direct_port: String,
     settings_device_name: String,
@@ -380,7 +492,10 @@ impl RdeskApp {
             relay_status: RelayStatus::Connecting,
             editing_alias_for: None,
             alias_draft: String::new(),
+            recent_filter: RecentFilter::All,
+            recent_search: String::new(),
             show_settings: false,
+            settings_tab: SettingsTab::Network,
             settings_new_password: String::new(),
             settings_status: None,
             update_tx,
@@ -752,26 +867,28 @@ impl RdeskApp {
         egui::TopBottomPanel::top("host_active_security_banner")
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(135, 32, 32))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .fill(egui::Color32::from_rgb(120, 24, 30))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(185, 50, 58)))
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "ACTIVE REMOTE SESSION ({})",
-                            self.active_host_sessions.len()
-                        ))
-                        .strong()
-                        .color(egui::Color32::WHITE),
+                    status_pill(
+                        ui,
+                        &format!("LIVE HOST SESSION ({})", self.active_host_sessions.len()),
+                        egui::Color32::from_rgb(252, 165, 165),
+                        egui::Color32::WHITE,
+                        egui::Color32::from_rgb(153, 27, 27),
+                        egui::Color32::from_rgb(220, 38, 38),
                     );
                     if let Some(first) = self.active_host_sessions.first() {
+                        ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Peer: {} ({}) | {} | SAS {}",
-                                first.peer_id, first.client_name, first.transport, first.session_sas
+                                "{} ({})  ·  {}  ·  SAS {}",
+                                first.client_name, first.peer_id, first.transport, first.session_sas
                             ))
-                            .color(egui::Color32::from_rgb(255, 225, 225)),
+                            .color(egui::Color32::from_rgb(254, 226, 226)),
                         )
                         .on_hover_text(format!("Peer Fingerprint: {}", first.fingerprint));
                     }
@@ -781,18 +898,26 @@ impl RdeskApp {
                                 .strong()
                                 .color(egui::Color32::WHITE),
                         )
-                        .fill(egui::Color32::from_rgb(200, 35, 35));
-                        if ui.add(btn).clicked() {
+                        .fill(egui::Color32::from_rgb(220, 38, 38));
+                        if ui.add_sized([158.0, 28.0], btn).clicked() {
                             self.net.disconnect_all_host_sessions();
                         }
                         if let Some(first) = self.active_host_sessions.first() {
-                            let unread = self.host_chat_unread.get(&first.session_id).copied().unwrap_or(0);
+                            let unread = self
+                                .host_chat_unread
+                                .get(&first.session_id)
+                                .copied()
+                                .unwrap_or(0);
                             let chat_lbl = if unread > 0 {
                                 format!("Chat ({unread})")
                             } else {
                                 "Chat".into()
                             };
-                            if ui.button(chat_lbl).clicked() {
+                            let chat_btn = egui::Button::new(
+                                egui::RichText::new(chat_lbl).color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(80, 20, 26));
+                            if ui.add_sized([78.0, 28.0], chat_btn).clicked() {
                                 if self.open_host_chat == Some(first.session_id) {
                                     self.open_host_chat = None;
                                 } else {
@@ -812,33 +937,45 @@ impl RdeskApp {
         };
         let mut open = true;
         let mut send_text: Option<String> = None;
-        egui::Window::new("Host Session Chat")
+        let peer_title = self
+            .active_host_sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .map(|s| format!("Chat · {} ({})", s.client_name, s.peer_id))
+            .unwrap_or_else(|| "Host Session Chat".into());
+        egui::Window::new(peer_title)
+            .id(egui::Id::new("host_session_chat_window"))
             .open(&mut open)
-            .default_width(340.0)
-            .default_height(320.0)
+            .default_width(370.0)
+            .default_height(420.0)
             .show(ctx, |ui| {
                 let msgs = self.host_chats.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
+                let scroll_h = (ui.available_height() - 48.0).max(160.0);
                 egui::ScrollArea::vertical()
-                    .max_height(220.0)
+                    .id_salt("host_chat_scroll")
+                    .max_height(scroll_h)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for m in msgs {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(format!("{}:", m.sender_name));
-                                ui.label(&m.text);
-                            });
-                        }
+                        render_chat_messages(ui, msgs, &self.config.device_name);
                     });
+                ui.add_space(6.0);
                 ui.separator();
+                ui.add_space(6.0);
                 let draft = self.host_chat_drafts.entry(sid).or_default();
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(draft)
-                            .hint_text("Type a message...")
-                            .desired_width(230.0),
+                    let input_w = (ui.available_width() - 78.0).max(140.0);
+                    let resp = ui.add_sized(
+                        [input_w, 30.0],
+                        egui::TextEdit::singleline(draft).hint_text("Type a message..."),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Send").clicked() || enter) && !draft.trim().is_empty() {
+                    let send_btn = egui::Button::new(
+                        egui::RichText::new("Send").strong().color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(37, 99, 235));
+                    if (ui.add_sized([70.0, 30.0], send_btn).clicked() || enter)
+                        && !draft.trim().is_empty()
+                    {
                         send_text = Some(draft.trim().to_string());
                         draft.clear();
                     }
@@ -871,51 +1008,121 @@ impl RdeskApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.label(
-                    egui::RichText::new(format!("Peer ID: {}", req.peer_id))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.label(format!("Device: {}", req.client_name));
-                ui.monospace(format!("Fingerprint: {}", req.fingerprint));
-                ui.monospace(format!("Session Code (SAS): {}", req.session_sas));
-                if req.otp_verified {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(90, 210, 120),
-                        "One-time password verified",
-                    );
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 190, 80),
-                        "No password verified (interactive request)",
-                    );
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("Granted Permissions:").strong());
-                let perms = self
-                    .consent_permissions
-                    .entry(req.session_id)
-                    .or_insert(req.requested_permissions);
-                ui.checkbox(&mut perms.allow_input, "Allow mouse and keyboard control");
-                ui.checkbox(&mut perms.allow_clipboard, "Allow clipboard sync");
-                ui.checkbox(&mut perms.allow_file_transfer, "Allow file transfer");
-                ui.checkbox(&mut perms.allow_audio, "Allow audio streaming");
+                ui.set_width(420.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(&req.client_name)
+                                .size(19.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("DeskControl ID: {}", req.peer_id))
+                                .monospace()
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if req.otp_verified {
+                            status_pill(
+                                ui,
+                                "OTP Verified",
+                                egui::Color32::from_rgb(74, 222, 128),
+                                egui::Color32::from_rgb(187, 247, 208),
+                                egui::Color32::from_rgb(20, 50, 35),
+                                egui::Color32::from_rgb(34, 120, 72),
+                            );
+                        } else {
+                            status_pill(
+                                ui,
+                                "Manual Approval",
+                                egui::Color32::from_rgb(251, 191, 36),
+                                egui::Color32::from_rgb(254, 240, 138),
+                                egui::Color32::from_rgb(55, 42, 16),
+                                egui::Color32::from_rgb(146, 98, 22),
+                            );
+                        }
+                    });
+                });
 
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(15, 23, 42))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(37, 99, 235)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new("END-TO-END SECURITY VERIFICATION")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(96, 165, 250)),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Session SAS:");
+                            ui.label(
+                                egui::RichText::new(&req.session_sas)
+                                    .size(16.0)
+                                    .strong()
+                                    .monospace()
+                                    .color(egui::Color32::WHITE),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!("Fingerprint: {}", req.fingerprint))
+                                .small()
+                                .monospace()
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+
+                ui.add_space(10.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("GRANTED PERMISSIONS")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(139, 148, 158)),
+                    );
+                    ui.add_space(4.0);
+                    let perms = self
+                        .consent_permissions
+                        .entry(req.session_id)
+                        .or_insert(req.requested_permissions);
+                    ui.checkbox(&mut perms.allow_input, "Allow mouse and keyboard control");
+                    ui.checkbox(&mut perms.allow_clipboard, "Allow clipboard sync");
+                    ui.checkbox(&mut perms.allow_file_transfer, "Allow file transfer");
+                    ui.checkbox(&mut perms.allow_audio, "Allow audio streaming");
+                });
+
+                ui.add_space(12.0);
+                ui.columns(2, |cols| {
                     let accept_btn = egui::Button::new(
-                        egui::RichText::new("Accept").strong().color(egui::Color32::WHITE),
+                        egui::RichText::new("Accept Connection")
+                            .strong()
+                            .color(egui::Color32::WHITE),
                     )
-                    .fill(egui::Color32::from_rgb(35, 140, 75));
-                    if ui.add_sized([165.0, 32.0], accept_btn).clicked() {
+                    .fill(egui::Color32::from_rgb(22, 163, 74));
+                    if cols[0]
+                        .add_sized([cols[0].available_width(), 36.0], accept_btn)
+                        .clicked()
+                    {
                         accepted = true;
                     }
                     let deny_btn = egui::Button::new(
-                        egui::RichText::new("Deny").strong().color(egui::Color32::WHITE),
+                        egui::RichText::new("Deny")
+                            .strong()
+                            .color(egui::Color32::WHITE),
                     )
-                    .fill(egui::Color32::from_rgb(175, 45, 45));
-                    if ui.add_sized([165.0, 32.0], deny_btn).clicked() {
+                    .fill(egui::Color32::from_rgb(220, 38, 38));
+                    if cols[1]
+                        .add_sized([cols[1].available_width(), 36.0], deny_btn)
+                        .clicked()
+                    {
                         denied = true;
                     }
                 });
@@ -944,213 +1151,392 @@ impl RdeskApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("Settings")
+        egui::Window::new("DeskControl Settings")
+            .id(egui::Id::new("deskcontrol_settings_window"))
             .open(&mut open)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(600.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.heading("Network");
-                ui.label("Rendezvous Relay WebSocket URL (ws:// or wss://):");
-                ui.text_edit_singleline(&mut self.settings_relay_url);
+                ui.set_width(580.0);
 
+                // Tab bar
                 ui.horizontal(|ui| {
-                    ui.label("Direct LAN TCP Port:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_direct_port)
-                            .desired_width(80.0),
-                    );
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Device Name:");
-                    ui.text_edit_singleline(&mut self.settings_device_name);
-                });
-
-                ui.separator();
-                ui.heading("Security & Unattended Access");
-                ui.checkbox(
-                    &mut self.settings_require_otp,
-                    "Require One-Time Password for attended connections",
-                );
-                ui.checkbox(
-                    &mut self.settings_unattended_enabled,
-                    "Enable unattended access with permanent password",
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Set Permanent Password:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_new_password)
-                            .password(true)
-                            .hint_text("Leave blank to keep existing"),
-                    );
-                });
-
-                ui.separator();
-                ui.heading("Streaming");
-                ui.horizontal(|ui| {
-                    ui.label("Quality:");
-                    egui::ComboBox::from_id_salt("quality_preset")
-                        .selected_text(format!("{:?}", self.config.quality_preset))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.config.quality_preset,
-                                QualityPreset::Auto,
-                                "Auto",
-                            );
-                            ui.selectable_value(
-                                &mut self.config.quality_preset,
-                                QualityPreset::High,
-                                "High",
-                            );
-                            ui.selectable_value(
-                                &mut self.config.quality_preset,
-                                QualityPreset::Balanced,
-                                "Balanced",
-                            );
-                            ui.selectable_value(
-                                &mut self.config.quality_preset,
-                                QualityPreset::LowBandwidth,
-                                "LowBandwidth",
-                            );
-                        });
-                });
-
-                #[cfg(windows)]
-                {
-                    ui.separator();
-                    ui.heading("Windows Unattended Service");
-                    let need_refresh = self
-                        .service_status_cache
-                        .map(|(t, _, _)| t.elapsed() >= Duration::from_secs(2))
-                        .unwrap_or(true);
-                    if need_refresh {
-                        let (inst, run) = is_service_installed_and_running();
-                        self.service_status_cache = Some((Instant::now(), inst, run));
+                    let tabs = [
+                        (SettingsTab::Network, "Network"),
+                        (SettingsTab::Security, "Security"),
+                        (SettingsTab::Streaming, "Streaming"),
+                        (SettingsTab::Service, "Service"),
+                        (SettingsTab::Updates, "Updates"),
+                    ];
+                    for (tab, label) in tabs {
+                        let active = self.settings_tab == tab;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .strong()
+                                .color(if active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(160, 174, 192)
+                                }),
+                        )
+                        .fill(if active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(28, 34, 46)
+                        })
+                        .corner_radius(egui::CornerRadius::same(8));
+                        if ui.add_sized([104.0, 32.0], btn).clicked() {
+                            self.settings_tab = tab;
+                        }
                     }
-                    let (_, installed, running) = self
-                        .service_status_cache
-                        .unwrap_or((Instant::now(), false, false));
-                    let st_txt = if installed && running {
-                        "Status: Installed & Running (pre-login access active)"
-                    } else if installed {
-                        "Status: Installed (Stopped)"
-                    } else {
-                        "Status: Not Installed"
-                    };
-                    ui.label(st_txt);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("Install / Sync Service (Admin)")
-                            .on_hover_text("Installs rdesk Windows service and copies your ID & password config")
-                            .clicked()
-                        {
-                            let _ = save_config(&self.data_dir, &self.config);
-                            match launch_elevated_service_action(true, &self.data_dir) {
-                                Ok(()) => {
-                                    self.service_status_cache = None;
-                                    self.settings_status = Some(
-                                        "Service installation triggered (accept UAC prompt).".into(),
-                                    );
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Tab body
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(240.0);
+
+                    match self.settings_tab {
+                        SettingsTab::Network => {
+                            ui.label(
+                                egui::RichText::new("IDENTITY & NETWORK")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.label("Device Display Name");
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::TextEdit::singleline(&mut self.settings_device_name),
+                            );
+                            ui.add_space(10.0);
+
+                            ui.label("Rendezvous Relay WebSocket URL (ws:// or wss://)");
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::TextEdit::singleline(&mut self.settings_relay_url),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Used for NAT traversal and peer discovery when peers are not on the same LAN.",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(10.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label("Direct LAN TCP Port:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.settings_direct_port)
+                                        .desired_width(90.0),
+                                );
+                            });
+                        }
+
+                        SettingsTab::Security => {
+                            ui.label(
+                                egui::RichText::new("ACCESS & AUTHENTICATION")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(8.0);
+                            ui.checkbox(
+                                &mut self.settings_require_otp,
+                                "Require One-Time Password for attended connections",
+                            );
+                            ui.add_space(6.0);
+                            ui.checkbox(
+                                &mut self.settings_unattended_enabled,
+                                "Enable unattended access with permanent password",
+                            );
+                            ui.add_space(12.0);
+                            ui.label(if self.config.unattended_password_hash.is_some() {
+                                "Permanent Unattended Password (currently configured)"
+                            } else {
+                                "Set Permanent Unattended Password (Argon2id)"
+                            });
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::TextEdit::singleline(&mut self.settings_new_password)
+                                    .password(true)
+                                    .hint_text("Leave blank to keep existing password"),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Device Fingerprint: {}",
+                                    self.identity.fingerprint()
+                                ))
+                                .small()
+                                .monospace()
+                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                        }
+
+                        SettingsTab::Streaming => {
+                            ui.label(
+                                egui::RichText::new("VIDEO & QUALITY PRESET")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Default Quality Preset:");
+                                egui::ComboBox::from_id_salt("quality_preset")
+                                    .selected_text(format!("{:?}", self.config.quality_preset))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.config.quality_preset,
+                                            QualityPreset::Auto,
+                                            "Auto",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.config.quality_preset,
+                                            QualityPreset::High,
+                                            "High",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.config.quality_preset,
+                                            QualityPreset::Balanced,
+                                            "Balanced",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.config.quality_preset,
+                                            QualityPreset::LowBandwidth,
+                                            "LowBandwidth",
+                                        );
+                                    });
+                            });
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Capture Engine: DXGI Desktop Duplication (multi-monitor)\n\
+                                     Codec Pipeline: Hardware/OpenH264 with lossless fallback\n\
+                                     Input & Clipboard: Unicode Thai/EN + bidirectional sync",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(156, 163, 175)),
+                            );
+                        }
+
+                        SettingsTab::Service => {
+                            ui.label(
+                                egui::RichText::new("WINDOWS UNATTENDED SERVICE")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(8.0);
+                            #[cfg(windows)]
+                            {
+                                let need_refresh = self
+                                    .service_status_cache
+                                    .map(|(t, _, _)| t.elapsed() >= Duration::from_secs(2))
+                                    .unwrap_or(true);
+                                if need_refresh {
+                                    let (inst, run) = is_service_installed_and_running();
+                                    self.service_status_cache = Some((Instant::now(), inst, run));
                                 }
-                                Err(e) => {
-                                    self.settings_status = Some(format!("Service install error: {e}"));
-                                }
+                                let (_, installed, running) = self
+                                    .service_status_cache
+                                    .unwrap_or((Instant::now(), false, false));
+                                ui.horizontal(|ui| {
+                                    if installed && running {
+                                        status_pill(
+                                            ui,
+                                            "Installed & Running (Pre-login active)",
+                                            egui::Color32::from_rgb(74, 222, 128),
+                                            egui::Color32::from_rgb(187, 247, 208),
+                                            egui::Color32::from_rgb(20, 50, 35),
+                                            egui::Color32::from_rgb(34, 120, 72),
+                                        );
+                                    } else if installed {
+                                        status_pill(
+                                            ui,
+                                            "Installed (Stopped)",
+                                            egui::Color32::from_rgb(251, 191, 36),
+                                            egui::Color32::from_rgb(254, 240, 138),
+                                            egui::Color32::from_rgb(55, 42, 16),
+                                            egui::Color32::from_rgb(146, 98, 22),
+                                        );
+                                    } else {
+                                        status_pill(
+                                            ui,
+                                            "Not Installed",
+                                            egui::Color32::from_rgb(156, 163, 175),
+                                            egui::Color32::from_rgb(209, 213, 219),
+                                            egui::Color32::from_rgb(31, 41, 55),
+                                            egui::Color32::from_rgb(55, 65, 81),
+                                        );
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Installing the background service lets you access this PC from the Windows lock screen, login screen, and UAC prompts.",
+                                    )
+                                    .small()
+                                    .color(egui::Color32::from_rgb(156, 163, 175)),
+                                );
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("Install / Sync Service (Admin)")
+                                        .on_hover_text("Installs DeskControl Windows service and syncs your ID & password config")
+                                        .clicked()
+                                    {
+                                        let _ = save_config(&self.data_dir, &self.config);
+                                        match launch_elevated_service_action(true, &self.data_dir) {
+                                            Ok(()) => {
+                                                self.service_status_cache = None;
+                                                self.settings_status = Some(
+                                                    "Service installation triggered (accept UAC prompt).".into(),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.settings_status =
+                                                    Some(format!("Service install error: {e}"));
+                                            }
+                                        }
+                                    }
+                                    if installed && ui.button("Uninstall Service (Admin)").clicked() {
+                                        match launch_elevated_service_action(false, &self.data_dir) {
+                                            Ok(()) => {
+                                                self.service_status_cache = None;
+                                                self.settings_status =
+                                                    Some("Service uninstall triggered.".into());
+                                            }
+                                            Err(e) => {
+                                                self.settings_status =
+                                                    Some(format!("Service uninstall error: {e}"));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                ui.weak("Windows Service management is only available on Windows.");
                             }
                         }
-                        if installed && ui.button("Uninstall Service (Admin)").clicked() {
-                            match launch_elevated_service_action(false, &self.data_dir) {
-                                Ok(()) => {
-                                    self.service_status_cache = None;
-                                    self.settings_status =
-                                        Some("Service uninstall triggered.".into());
+
+                        SettingsTab::Updates => {
+                            ui.label(
+                                egui::RichText::new("SOFTWARE UPDATES")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(format!("Installed Version: v{}", env!("CARGO_PKG_VERSION")));
+                            ui.add_space(6.0);
+                            ui.checkbox(
+                                &mut self.settings_check_updates,
+                                "Automatically check for new DeskControl versions on startup",
+                            );
+                            ui.add_space(10.0);
+                            ui.label("Update Manifest / GitHub Releases API URL");
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::TextEdit::singleline(&mut self.settings_update_url),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let check_btn = ui.add_enabled(
+                                    !self.update_checking,
+                                    egui::Button::new(if self.update_checking {
+                                        "Checking..."
+                                    } else {
+                                        "Check for Updates Now"
+                                    }),
+                                );
+                                if check_btn.clicked() {
+                                    self.update_checking = true;
+                                    self.update_check_status = Some("Checking...".into());
+                                    let url = self.settings_update_url.trim().to_string();
+                                    let tx = self.update_tx.clone();
+                                    let ctx_up = ctx.clone();
+                                    self.rt.spawn(async move {
+                                        let res = check_for_updates(&url).await;
+                                        let _ = tx.send((true, res));
+                                        ctx_up.request_repaint();
+                                    });
                                 }
-                                Err(e) => {
-                                    self.settings_status =
-                                        Some(format!("Service uninstall error: {e}"));
+                                if let Some(st) = &self.update_check_status {
+                                    ui.label(st);
                                 }
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if let Some(msg) = &self.settings_status {
+                        let color = if msg.to_lowercase().contains("error") {
+                            egui::Color32::from_rgb(248, 113, 113)
+                        } else {
+                            egui::Color32::from_rgb(74, 222, 128)
+                        };
+                        ui.colored_label(color, msg);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_sized([84.0, 32.0], egui::Button::new("Close")).clicked() {
+                            self.show_settings = false;
+                        }
+                        let save_btn = egui::Button::new(
+                            egui::RichText::new("Save Settings")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(37, 99, 235));
+                        if ui.add_sized([124.0, 32.0], save_btn).clicked() {
+                            self.config.relay_url = self.settings_relay_url.trim().to_string();
+                            if let Ok(port) = self.settings_direct_port.trim().parse::<u16>() {
+                                self.config.direct_tcp_port = port;
+                            }
+                            if !self.settings_device_name.trim().is_empty() {
+                                self.config.device_name =
+                                    self.settings_device_name.trim().to_string();
+                            }
+                            self.config.require_otp_for_attended = self.settings_require_otp;
+                            self.config.unattended_enabled = self.settings_unattended_enabled;
+                            self.config.check_updates = self.settings_check_updates;
+                            self.config.update_manifest_url =
+                                self.settings_update_url.trim().to_string();
+
+                            let mut err = None;
+                            if !self.settings_new_password.is_empty() {
+                                match hash_password(&self.settings_new_password) {
+                                    Ok(h) => {
+                                        self.config.unattended_password_hash = Some(h);
+                                        self.settings_new_password.clear();
+                                    }
+                                    Err(e) => {
+                                        err = Some(format!("Password hash error: {e}"));
+                                    }
+                                }
+                            }
+                            if let Some(e) = err {
+                                self.settings_status = Some(e);
+                            } else if let Err(e) = save_config(&self.data_dir, &self.config) {
+                                self.settings_status = Some(format!("Save error: {e}"));
+                            } else {
+                                self.net.update_config(self.config.clone());
+                                self.settings_status = Some("Saved.".into());
                             }
                         }
                     });
-                }
-
-                ui.separator();
-                ui.heading("Updates");
-                ui.checkbox(
-                    &mut self.settings_check_updates,
-                    "Automatically check for new DeskControl versions",
-                );
-                ui.label("Update Manifest URL:");
-                ui.text_edit_singleline(&mut self.settings_update_url);
-                ui.horizontal(|ui| {
-                    let check_btn = ui.add_enabled(
-                        !self.update_checking,
-                        egui::Button::new(if self.update_checking {
-                            "Checking..."
-                        } else {
-                            "Check for Updates"
-                        }),
-                    );
-                    if check_btn.clicked() {
-                        self.update_checking = true;
-                        self.update_check_status = Some("Checking...".into());
-                        let url = self.settings_update_url.trim().to_string();
-                        let tx = self.update_tx.clone();
-                        let ctx_up = ctx.clone();
-                        self.rt.spawn(async move {
-                            let res = check_for_updates(&url).await;
-                            let _ = tx.send((true, res));
-                            ctx_up.request_repaint();
-                        });
-                    }
-                    if let Some(st) = &self.update_check_status {
-                        ui.label(st);
-                    }
-                });
-
-                if let Some(msg) = &self.settings_status {
-                    ui.colored_label(egui::Color32::from_rgb(100, 220, 140), msg);
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Save Settings").clicked() {
-                        self.config.relay_url = self.settings_relay_url.trim().to_string();
-                        if let Ok(port) = self.settings_direct_port.trim().parse::<u16>() {
-                            self.config.direct_tcp_port = port;
-                        }
-                        if !self.settings_device_name.trim().is_empty() {
-                            self.config.device_name = self.settings_device_name.trim().to_string();
-                        }
-                        self.config.require_otp_for_attended = self.settings_require_otp;
-                        self.config.unattended_enabled = self.settings_unattended_enabled;
-                        self.config.check_updates = self.settings_check_updates;
-                        self.config.update_manifest_url =
-                            self.settings_update_url.trim().to_string();
-
-                        let mut err = None;
-                        if !self.settings_new_password.is_empty() {
-                            match hash_password(&self.settings_new_password) {
-                                Ok(h) => {
-                                    self.config.unattended_password_hash = Some(h);
-                                    self.settings_new_password.clear();
-                                }
-                                Err(e) => {
-                                    err = Some(format!("Password hash error: {e}"));
-                                }
-                            }
-                        }
-                        if let Some(e) = err {
-                            self.settings_status = Some(e);
-                        } else if let Err(e) = save_config(&self.data_dir, &self.config) {
-                            self.settings_status = Some(format!("Save error: {e}"));
-                        } else {
-                            self.net.update_config(self.config.clone());
-                            self.settings_status = Some("Saved.".into());
-                        }
-                    }
-                    if ui.button("Close").clicked() {
-                        self.show_settings = false;
-                    }
                 });
             });
         if !open {
@@ -1218,135 +1604,180 @@ impl RdeskApp {
                     .inner_margin(egui::Margin::symmetric(24, 20)),
             )
             .show(ctx, |ui| {
-                ui.set_max_width(880.0);
-                ui.horizontal(|ui| {
-                    if let Some(logo) = &self.logo_texture {
-                        ui.add(egui::Image::from_texture((logo.id(), egui::vec2(34.0, 34.0))));
+                let container_w = ui.available_width().min(920.0);
+                let side_pad = ((ui.available_width() - container_w) * 0.5).max(0.0);
+                ui.horizontal(|outer| {
+                    if side_pad > 0.0 {
+                        outer.add_space(side_pad);
                     }
-                    ui.vertical(|ui| {
+                    outer.vertical(|ui| {
+                        ui.set_width(container_w);
+
+                        // Top Brand & Relay Status Header
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("DeskControl")
-                                    .size(22.0)
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("v{CURRENT_VERSION}"))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                        });
-                        match &self.relay_status {
-                            RelayStatus::Online { observed_addr } => {
-                                let tip = observed_addr
-                                    .map(|a| format!("Connected via relay ({a})"))
-                                    .unwrap_or_else(|| "Connected to relay".into());
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(52, 211, 153),
-                                    "● Ready for connections",
-                                )
-                                .on_hover_text(tip);
+                            if let Some(logo) = &self.logo_texture {
+                                ui.add(egui::Image::from_texture((
+                                    logo.id(),
+                                    egui::vec2(38.0, 38.0),
+                                )));
                             }
-                            RelayStatus::Connecting => {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(251, 191, 36),
-                                    "● Connecting to relay...",
-                                );
-                            }
-                            RelayStatus::Disconnected => {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(248, 113, 113),
-                                    "● Offline",
-                                );
-                            }
-                            RelayStatus::Error(e) => {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(248, 113, 113),
-                                    "● Relay Error (hover for details)",
-                                )
-                                .on_hover_text(e);
-                            }
-                        }
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Settings").clicked() {
-                            self.settings_status = None;
-                            self.show_settings = true;
-                        }
-                        if self.pending_reconnect.is_some()
-                            && ui.button("Cancel Reconnect").clicked()
-                        {
-                            self.pending_reconnect = None;
-                            self.connect_error = Some("Auto-reconnect cancelled.".into());
-                        }
-                    });
-                });
-
-                // Update suggestion banner when a new version is detected
-                if !self.update_dismissed {
-                    if let Some(info) = self.update_available.clone() {
-                        ui.add_space(10.0);
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(23, 37, 68))
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgb(56, 189, 248),
-                            ))
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "New version available: DeskControl v{} (current v{CURRENT_VERSION})",
-                                            info.version
-                                        ))
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(224, 242, 254)),
+                                        egui::RichText::new("DeskControl")
+                                            .size(22.0)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button("Dismiss").clicked() {
-                                                self.update_dismissed = true;
-                                            }
-                                            let dl_btn = egui::Button::new(
-                                                egui::RichText::new("Download")
-                                                    .strong()
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(egui::Color32::from_rgb(37, 99, 235));
-                                            if ui.add(dl_btn).clicked() {
-                                                let _ = webbrowser::open(&info.download_url);
-                                            }
-                                            if ui.button("What's New").clicked() {
-                                                self.show_release_notes = true;
-                                            }
-                                        },
+                                    ui.label(
+                                        egui::RichText::new(format!("v{CURRENT_VERSION}"))
+                                            .small()
+                                            .color(egui::Color32::from_rgb(139, 148, 158)),
                                     );
                                 });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Encrypted Remote Desktop  ·  {}",
+                                        self.config.device_name
+                                    ))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                                );
                             });
-                    }
-                }
 
-                ui.add_space(16.0);
-                ui.columns(2, |cols| {
-                    card_frame().show(&mut cols[0], |ui| {
-                        ui.set_min_height(172.0);
-                        ui.label(
-                            egui::RichText::new("YOUR ID")
-                                .small()
-                                .strong()
-                                .color(egui::Color32::from_rgb(139, 148, 158)),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let id_text = self.identity.peer_id.to_string();
-                            ui.label(
-                                egui::RichText::new(&id_text)
-                                    .size(28.0)
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let settings_btn = egui::Button::new("Settings")
+                                    .fill(egui::Color32::from_rgb(30, 36, 48));
+                                if ui.add_sized([86.0, 30.0], settings_btn).clicked() {
+                                    self.settings_status = None;
+                                    self.show_settings = true;
+                                }
+                                if self.pending_reconnect.is_some()
+                                    && ui.button("Cancel Reconnect").clicked()
+                                {
+                                    self.pending_reconnect = None;
+                                    self.connect_error = Some("Auto-reconnect cancelled.".into());
+                                }
+                                match &self.relay_status {
+                                    RelayStatus::Online { observed_addr } => {
+                                        let tip = observed_addr
+                                            .map(|a| format!("Connected via relay ({a})"))
+                                            .unwrap_or_else(|| "Connected to relay".into());
+                                        ui.scope(|ui| {
+                                            status_pill(
+                                                ui,
+                                                "Ready",
+                                                egui::Color32::from_rgb(52, 211, 153),
+                                                egui::Color32::from_rgb(167, 243, 208),
+                                                egui::Color32::from_rgb(16, 42, 34),
+                                                egui::Color32::from_rgb(30, 90, 68),
+                                            );
+                                        })
+                                        .response
+                                        .on_hover_text(tip);
+                                    }
+                                    RelayStatus::Connecting => {
+                                        status_pill(
+                                            ui,
+                                            "Connecting...",
+                                            egui::Color32::from_rgb(251, 191, 36),
+                                            egui::Color32::from_rgb(254, 240, 138),
+                                            egui::Color32::from_rgb(48, 38, 16),
+                                            egui::Color32::from_rgb(120, 88, 22),
+                                        );
+                                    }
+                                    RelayStatus::Disconnected => {
+                                        status_pill(
+                                            ui,
+                                            "Offline",
+                                            egui::Color32::from_rgb(248, 113, 113),
+                                            egui::Color32::from_rgb(254, 202, 202),
+                                            egui::Color32::from_rgb(52, 22, 26),
+                                            egui::Color32::from_rgb(127, 29, 29),
+                                        );
+                                    }
+                                    RelayStatus::Error(e) => {
+                                        ui.scope(|ui| {
+                                            status_pill(
+                                                ui,
+                                                "Relay Error",
+                                                egui::Color32::from_rgb(248, 113, 113),
+                                                egui::Color32::from_rgb(254, 202, 202),
+                                                egui::Color32::from_rgb(52, 22, 26),
+                                                egui::Color32::from_rgb(127, 29, 29),
+                                            );
+                                        })
+                                        .response
+                                        .on_hover_text(e);
+                                    }
+                                }
+                            });
+                        });
+
+                        // Update suggestion banner when a new version is detected
+                        if !self.update_dismissed {
+                            if let Some(info) = self.update_available.clone() {
+                                ui.add_space(12.0);
+                                egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgb(23, 37, 68))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(56, 189, 248),
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "New version available: DeskControl v{} (current v{CURRENT_VERSION})",
+                                                    info.version
+                                                ))
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(224, 242, 254)),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.button("Dismiss").clicked() {
+                                                        self.update_dismissed = true;
+                                                    }
+                                                    let dl_btn = egui::Button::new(
+                                                        egui::RichText::new("Download")
+                                                            .strong()
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(37, 99, 235));
+                                                    if ui.add(dl_btn).clicked() {
+                                                        let _ = webbrowser::open(&info.download_url);
+                                                    }
+                                                    if ui.button("What's New").clicked() {
+                                                        self.show_release_notes = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                        }
+
+                        ui.add_space(16.0);
+                        ui.columns(2, |cols| {
+                            card_frame().show(&mut cols[0], |ui| {
+                                ui.set_min_height(192.0);
+                                ui.label(
+                                    egui::RichText::new("THIS DEVICE · YOUR DESKCONTROL ID")
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let id_text = self.identity.peer_id.to_string();
+                                    ui.label(
+                                        egui::RichText::new(&id_text)
+                                            .size(28.0)
                                     .strong()
                                     .monospace()
                                     .color(egui::Color32::from_rgb(96, 165, 250)),
@@ -1439,14 +1870,14 @@ impl RdeskApp {
                     });
 
                     card_frame().show(&mut cols[1], |ui| {
-                        ui.set_min_height(172.0);
+                        ui.set_min_height(192.0);
                         ui.label(
-                            egui::RichText::new("REMOTE ID")
+                            egui::RichText::new("CONNECT TO REMOTE PC")
                                 .small()
                                 .strong()
                                 .color(egui::Color32::from_rgb(139, 148, 158)),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         let resp = ui.add_sized(
                             [ui.available_width(), 34.0],
                             egui::TextEdit::singleline(&mut self.remote_id_input)
@@ -1495,18 +1926,85 @@ impl RdeskApp {
                 });
 
                 ui.add_space(18.0);
-                ui.label(
-                    egui::RichText::new("RECENT CONNECTIONS")
-                        .small()
-                        .strong()
-                        .color(egui::Color32::from_rgb(139, 148, 158)),
-                );
-                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("RECENT CONNECTIONS")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(139, 148, 158)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fav_active = self.recent_filter == RecentFilter::Favorites;
+                        let fav_btn = egui::Button::new(
+                            egui::RichText::new("Favorites ★").small().color(if fav_active {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(160, 174, 192)
+                            }),
+                        )
+                        .fill(if fav_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(28, 34, 46)
+                        });
+                        if ui.add(fav_btn).clicked() {
+                            self.recent_filter = RecentFilter::Favorites;
+                        }
+
+                        let all_active = self.recent_filter == RecentFilter::All;
+                        let all_btn = egui::Button::new(
+                            egui::RichText::new("All").small().color(if all_active {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(160, 174, 192)
+                            }),
+                        )
+                        .fill(if all_active {
+                            egui::Color32::from_rgb(37, 99, 235)
+                        } else {
+                            egui::Color32::from_rgb(28, 34, 46)
+                        });
+                        if ui.add(all_btn).clicked() {
+                            self.recent_filter = RecentFilter::All;
+                        }
+
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.recent_search)
+                                .hint_text("Search alias or ID...")
+                                .desired_width(170.0),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+
+                let q = self.recent_search.trim().to_lowercase();
+                let filtered_peers: Vec<_> = self
+                    .config
+                    .recent_peers
+                    .iter()
+                    .filter(|p| {
+                        if self.recent_filter == RecentFilter::Favorites && !p.favorite {
+                            return false;
+                        }
+                        if q.is_empty() {
+                            return true;
+                        }
+                        p.alias.to_lowercase().contains(&q)
+                            || p.peer_id.to_string().contains(&q)
+                            || p.peer_id.compact().contains(&q)
+                    })
+                    .cloned()
+                    .collect();
 
                 if self.config.recent_peers.is_empty() {
                     card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.weak("No recent connections yet. Enter a Remote ID above to start a session.");
+                    });
+                } else if filtered_peers.is_empty() {
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.weak("No matching peers for the current filter.");
                     });
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1515,7 +2013,7 @@ impl RdeskApp {
                         let mut save_alias: Option<(PeerId, String)> = None;
                         let mut remove_id: Option<PeerId> = None;
 
-                        for peer in &self.config.recent_peers {
+                        for peer in &filtered_peers {
                             egui::Frame::NONE
                                 .fill(egui::Color32::from_rgb(22, 27, 34))
                                 .stroke(egui::Stroke::new(
@@ -1628,7 +2126,9 @@ impl RdeskApp {
                     }
                 });
             }
-        });
+                    });
+                });
+            });
     }
 
     fn render_viewer_session(&mut self, ctx: &egui::Context) {
@@ -1663,8 +2163,9 @@ impl RdeskApp {
             egui::TopBottomPanel::top("viewer_session_toolbar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(22, 26, 34, 238))
-                        .inner_margin(egui::Margin::symmetric(10, 6)),
+                        .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 244))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 48, 66)))
+                        .inner_margin(egui::Margin::symmetric(14, 7)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1673,18 +2174,22 @@ impl RdeskApp {
                         } else {
                             format!("{} ({})", vs.host_name, vs.target_id)
                         };
-                        ui.strong(label);
+                        ui.label(
+                            egui::RichText::new(label)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
 
-                        // Quality indicator
+                        // Quality indicator pill
                         let q_color = match (vs.rtt_ms, vs.current_fps) {
                             (Some(rtt), fps) if rtt < 80 && fps >= 15.0 => {
-                                egui::Color32::from_rgb(80, 220, 120)
+                                egui::Color32::from_rgb(52, 211, 153)
                             }
                             (Some(rtt), fps) if rtt < 180 && fps >= 6.0 => {
-                                egui::Color32::from_rgb(240, 195, 75)
+                                egui::Color32::from_rgb(251, 191, 36)
                             }
-                            _ if vs.connected => egui::Color32::from_rgb(235, 95, 95),
-                            _ => egui::Color32::GRAY,
+                            _ if vs.connected => egui::Color32::from_rgb(248, 113, 113),
+                            _ => egui::Color32::from_rgb(156, 163, 175),
                         };
                         let rtt_str = vs
                             .rtt_ms
@@ -1694,17 +2199,26 @@ impl RdeskApp {
                             .transport
                             .map(|t| t.to_string())
                             .unwrap_or_else(|| "Connecting".into());
-                        ui.colored_label(
-                            q_color,
-                            format!(
-                                "● {} | {:.0} fps | {} kbps | {}",
+                        status_pill(
+                            ui,
+                            &format!(
+                                "{} · {:.0} fps · {} kbps · {}",
                                 rtt_str, vs.current_fps, vs.current_kbps, trans_str
                             ),
+                            q_color,
+                            egui::Color32::from_rgb(226, 232, 240),
+                            egui::Color32::from_rgb(24, 30, 42),
+                            egui::Color32::from_rgb(45, 55, 72),
                         );
 
                         if let Some(peer) = &vs.peer {
-                            ui.monospace(format!("SAS {}", peer.session_sas))
-                                .on_hover_text(format!("Identity Fingerprint: {}", peer.fingerprint));
+                            ui.label(
+                                egui::RichText::new(format!("SAS {}", peer.session_sas))
+                                    .small()
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(147, 197, 253)),
+                            )
+                            .on_hover_text(format!("Identity Fingerprint: {}", peer.fingerprint));
                         }
 
                         if !vs.monitors.is_empty() {
@@ -2216,34 +2730,112 @@ impl RdeskApp {
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(60.0);
-                            ui.heading(
-                                egui::RichText::new(&vs.status_text)
-                                    .size(20.0)
-                                    .color(egui::Color32::WHITE),
-                            );
-                            if let Some(peer) = &vs.peer {
-                                ui.add_space(8.0);
-                                ui.monospace(format!(
-                                    "E2E Verified | Peer FP: {} | SAS: {}",
-                                    peer.fingerprint, peer.session_sas
-                                ));
-                            }
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(430.0);
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(6.0);
+                                if let Some(logo) = &self.logo_texture {
+                                    ui.add(egui::Image::from_texture((
+                                        logo.id(),
+                                        egui::vec2(48.0, 48.0),
+                                    )));
+                                    ui.add_space(8.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("Connecting to {}", vs.target_id))
+                                        .size(19.0)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(&vs.status_text)
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+                                if let Some(peer) = &vs.peer {
+                                    ui.add_space(12.0);
+                                    egui::Frame::NONE
+                                        .fill(egui::Color32::from_rgb(15, 23, 42))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(37, 99, 235),
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("E2E ENCRYPTED HANDSHAKE")
+                                                    .small()
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(96, 165, 250)),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "SAS: {}",
+                                                    peer.session_sas
+                                                ))
+                                                .strong()
+                                                .monospace()
+                                                .color(egui::Color32::WHITE),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "FP: {}",
+                                                    peer.fingerprint
+                                                ))
+                                                .small()
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                            );
+                                        });
+                                }
+                                ui.add_space(14.0);
+                                let cancel_btn = egui::Button::new(
+                                    egui::RichText::new("Cancel Connection")
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(185, 45, 45));
+                                if ui.add_sized([170.0, 34.0], cancel_btn).clicked() {
+                                    disconnect_clicked = true;
+                                }
+                            });
                         });
                     });
                 }
 
-                // Subtle edge hint when toolbar is auto-hidden
+                // Subtle edge pill when toolbar is auto-hidden
                 if !show_toolbar {
+                    let pill_w = 136.0;
+                    let pill_h = 18.0;
                     let rect = egui::Rect::from_min_size(
-                        egui::pos2(ui.max_rect().center().x - 60.0, ui.min_rect().top()),
-                        egui::vec2(120.0, 6.0),
+                        egui::pos2(
+                            ui.max_rect().center().x - pill_w * 0.5,
+                            ui.min_rect().top() + 2.0,
+                        ),
+                        egui::vec2(pill_w, pill_h),
                     );
                     ui.painter().rect_filled(
                         rect,
-                        3.0,
-                        egui::Color32::from_rgba_unmultiplied(180, 195, 220, 90),
+                        9.0,
+                        egui::Color32::from_rgba_unmultiplied(18, 22, 30, 185),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        9.0,
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(70, 85, 110, 160),
+                        ),
+                        egui::StrokeKind::Middle,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "DeskControl · Hover",
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_rgba_unmultiplied(203, 213, 225, 200),
                     );
                 }
 
@@ -2301,61 +2893,84 @@ impl RdeskApp {
             let mut open = true;
             let sid_opt = vs.session_id;
             let net = self.net.clone();
-            egui::Window::new("File Transfer")
+            egui::Window::new("DeskControl File Transfer")
+                .id(egui::Id::new("deskcontrol_file_manager"))
                 .open(&mut open)
-                .default_width(740.0)
-                .default_height(480.0)
+                .default_width(840.0)
+                .default_height(540.0)
                 .show(ctx, |ui| {
                     ui.columns(2, |cols| {
                         // Left Pane: Local
-                        cols[0].group(|ui| {
-                            ui.strong("Local PC");
+                        card_frame().show(&mut cols[0], |ui| {
                             ui.horizontal(|ui| {
-                                if ui.button("Drives").clicked() {
-                                    let (d, e, _) = list_directory(None);
-                                    vs.local_dir = d;
-                                    vs.local_entries = e;
-                                    vs.local_selected = None;
-                                }
-                                if ui.button("Downloads").clicked() {
-                                    let dl = default_download_dir().to_string_lossy().to_string();
-                                    let (d, e, _) = list_directory(Some(&dl));
-                                    vs.local_dir = d;
-                                    vs.local_entries = e;
-                                    vs.local_selected = None;
-                                }
-                                if ui.button("Up").clicked() {
-                                    if let Some(p) = parent_directory(&vs.local_dir) {
-                                        let (d, e, _) = list_directory(Some(&p));
-                                        vs.local_dir = d;
-                                        vs.local_entries = e;
-                                        vs.local_selected = None;
-                                    }
-                                }
-                                if ui.button("Refresh").clicked() {
-                                    let (d, e, _) = list_directory(Some(&vs.local_dir));
-                                    vs.local_dir = d;
-                                    vs.local_entries = e;
-                                }
+                                ui.label(
+                                    egui::RichText::new("LOCAL PC")
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(96, 165, 250)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Refresh").clicked() {
+                                            let (d, e, _) = list_directory(Some(&vs.local_dir));
+                                            vs.local_dir = d;
+                                            vs.local_entries = e;
+                                        }
+                                        if ui.button("Up").clicked() {
+                                            if let Some(p) = parent_directory(&vs.local_dir) {
+                                                let (d, e, _) = list_directory(Some(&p));
+                                                vs.local_dir = d;
+                                                vs.local_entries = e;
+                                                vs.local_selected = None;
+                                            }
+                                        }
+                                        if ui.button("Downloads").clicked() {
+                                            let dl =
+                                                default_download_dir().to_string_lossy().to_string();
+                                            let (d, e, _) = list_directory(Some(&dl));
+                                            vs.local_dir = d;
+                                            vs.local_entries = e;
+                                            vs.local_selected = None;
+                                        }
+                                        if ui.button("Drives").clicked() {
+                                            let (d, e, _) = list_directory(None);
+                                            vs.local_dir = d;
+                                            vs.local_entries = e;
+                                            vs.local_selected = None;
+                                        }
+                                    },
+                                );
                             });
-                            ui.monospace(if vs.local_dir.is_empty() {
-                                "Computer / Drives"
-                            } else {
-                                &vs.local_dir
-                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(if vs.local_dir.is_empty() {
+                                    "Computer / Drives"
+                                } else {
+                                    &vs.local_dir
+                                })
+                                .small()
+                                .monospace()
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                            );
+                            ui.separator();
                             let mut open_dir: Option<String> = None;
                             egui::ScrollArea::vertical()
                                 .id_salt("local_files_scroll")
-                                .max_height(220.0)
+                                .max_height(250.0)
                                 .show(ui, |ui| {
                                     for (idx, ent) in vs.local_entries.iter().enumerate() {
-                                        let prefix = if ent.is_dir { "[DIR]" } else { "     " };
+                                        let kind = if ent.is_dir { "[DIR]" } else { "[FILE]" };
                                         let size_str = if ent.is_dir {
                                             String::new()
                                         } else {
                                             format_size(ent.size)
                                         };
-                                        let lbl = format!("{prefix} {}  {size_str}", ent.name);
+                                        let lbl = if size_str.is_empty() {
+                                            format!("{kind}  {}", ent.name)
+                                        } else {
+                                            format!("{kind}  {}   ({size_str})", ent.name)
+                                        };
                                         let sel = vs.local_selected == Some(idx);
                                         let resp = ui.selectable_label(sel, lbl);
                                         if resp.clicked() {
@@ -2372,13 +2987,20 @@ impl RdeskApp {
                                 vs.local_entries = e;
                                 vs.local_selected = None;
                             }
+                            ui.add_space(6.0);
                             let can_upload = vs
                                 .local_selected
                                 .and_then(|i| vs.local_entries.get(i))
                                 .map(|e| !e.is_dir)
                                 .unwrap_or(false);
+                            let up_btn = egui::Button::new(
+                                egui::RichText::new("Upload Selected ->")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(37, 99, 235));
                             if ui
-                                .add_enabled(can_upload, egui::Button::new("Upload ->"))
+                                .add_enabled(can_upload, up_btn)
                                 .clicked()
                             {
                                 if let (Some(sid), Some(idx)) = (sid_opt, vs.local_selected) {
@@ -2402,78 +3024,106 @@ impl RdeskApp {
                         });
 
                         // Right Pane: Remote
-                        cols[1].group(|ui| {
-                            ui.strong("Remote PC");
+                        card_frame().show(&mut cols[1], |ui| {
                             ui.horizontal(|ui| {
-                                if ui.button("Drives").clicked() {
-                                    if let Some(sid) = sid_opt {
-                                        let rid = vs.next_list_req_id;
-                                        vs.next_list_req_id += 1;
-                                        net.send_viewer_message(
-                                            sid,
-                                            SessionMessage::File(FileMessage::ListDirRequest {
-                                                req_id: rid,
-                                                path: None,
-                                            }),
-                                        );
-                                    }
-                                }
-                                if ui.button("Up").clicked() {
-                                    if let (Some(sid), Some(p)) =
-                                        (sid_opt, parent_directory(&vs.remote_dir))
-                                    {
-                                        let rid = vs.next_list_req_id;
-                                        vs.next_list_req_id += 1;
-                                        let path_opt = if p.is_empty() { None } else { Some(p) };
-                                        net.send_viewer_message(
-                                            sid,
-                                            SessionMessage::File(FileMessage::ListDirRequest {
-                                                req_id: rid,
-                                                path: path_opt,
-                                            }),
-                                        );
-                                    }
-                                }
-                                if ui.button("Refresh").clicked() {
-                                    if let Some(sid) = sid_opt {
-                                        let rid = vs.next_list_req_id;
-                                        vs.next_list_req_id += 1;
-                                        let path_opt = if vs.remote_dir.is_empty() {
-                                            None
-                                        } else {
-                                            Some(vs.remote_dir.clone())
-                                        };
-                                        net.send_viewer_message(
-                                            sid,
-                                            SessionMessage::File(FileMessage::ListDirRequest {
-                                                req_id: rid,
-                                                path: path_opt,
-                                            }),
-                                        );
-                                    }
-                                }
+                                ui.label(
+                                    egui::RichText::new("REMOTE PC")
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(52, 211, 153)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Refresh").clicked() {
+                                            if let Some(sid) = sid_opt {
+                                                let rid = vs.next_list_req_id;
+                                                vs.next_list_req_id += 1;
+                                                let path_opt = if vs.remote_dir.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(vs.remote_dir.clone())
+                                                };
+                                                net.send_viewer_message(
+                                                    sid,
+                                                    SessionMessage::File(
+                                                        FileMessage::ListDirRequest {
+                                                            req_id: rid,
+                                                            path: path_opt,
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        if ui.button("Up").clicked() {
+                                            if let (Some(sid), Some(p)) =
+                                                (sid_opt, parent_directory(&vs.remote_dir))
+                                            {
+                                                let rid = vs.next_list_req_id;
+                                                vs.next_list_req_id += 1;
+                                                let path_opt =
+                                                    if p.is_empty() { None } else { Some(p) };
+                                                net.send_viewer_message(
+                                                    sid,
+                                                    SessionMessage::File(
+                                                        FileMessage::ListDirRequest {
+                                                            req_id: rid,
+                                                            path: path_opt,
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        if ui.button("Drives").clicked() {
+                                            if let Some(sid) = sid_opt {
+                                                let rid = vs.next_list_req_id;
+                                                vs.next_list_req_id += 1;
+                                                net.send_viewer_message(
+                                                    sid,
+                                                    SessionMessage::File(
+                                                        FileMessage::ListDirRequest {
+                                                            req_id: rid,
+                                                            path: None,
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
                             });
-                            ui.monospace(if vs.remote_dir.is_empty() {
-                                "Remote / Drives"
-                            } else {
-                                &vs.remote_dir
-                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(if vs.remote_dir.is_empty() {
+                                    "Remote / Drives"
+                                } else {
+                                    &vs.remote_dir
+                                })
+                                .small()
+                                .monospace()
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                            );
                             if let Some(err) = &vs.remote_dir_error {
-                                ui.colored_label(egui::Color32::from_rgb(235, 100, 100), err);
+                                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
                             }
+                            ui.separator();
                             let mut open_rdir: Option<String> = None;
                             egui::ScrollArea::vertical()
                                 .id_salt("remote_files_scroll")
-                                .max_height(220.0)
+                                .max_height(250.0)
                                 .show(ui, |ui| {
                                     for (idx, ent) in vs.remote_entries.iter().enumerate() {
-                                        let prefix = if ent.is_dir { "[DIR]" } else { "     " };
+                                        let kind = if ent.is_dir { "[DIR]" } else { "[FILE]" };
                                         let size_str = if ent.is_dir {
                                             String::new()
                                         } else {
                                             format_size(ent.size)
                                         };
-                                        let lbl = format!("{prefix} {}  {size_str}", ent.name);
+                                        let lbl = if size_str.is_empty() {
+                                            format!("{kind}  {}", ent.name)
+                                        } else {
+                                            format!("{kind}  {}   ({size_str})", ent.name)
+                                        };
                                         let sel = vs.remote_selected == Some(idx);
                                         let resp = ui.selectable_label(sel, lbl);
                                         if resp.clicked() {
@@ -2497,13 +3147,20 @@ impl RdeskApp {
                                     );
                                 }
                             }
+                            ui.add_space(6.0);
                             let can_download = vs
                                 .remote_selected
                                 .and_then(|i| vs.remote_entries.get(i))
                                 .map(|e| !e.is_dir)
                                 .unwrap_or(false);
+                            let dl_btn = egui::Button::new(
+                                egui::RichText::new("<- Download Selected")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(22, 163, 74));
                             if ui
-                                .add_enabled(can_download, egui::Button::new("<- Download"))
+                                .add_enabled(can_download, dl_btn)
                                 .clicked()
                             {
                                 if let (Some(sid), Some(idx)) = (sid_opt, vs.remote_selected) {
@@ -2528,15 +3185,21 @@ impl RdeskApp {
                         });
                     });
 
-                    ui.separator();
-                    ui.strong("Transfers");
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("TRANSFERS")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(139, 148, 158)),
+                    );
+                    ui.add_space(4.0);
                     let transfers = net.viewer_files().statuses_snapshot();
                     if transfers.is_empty() {
-                        ui.weak("No transfers yet. Tip: you can also drag & drop files onto the remote screen.");
+                        ui.weak("No transfers yet. Tip: you can also drag & drop files directly onto the remote screen.");
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("transfers_scroll")
-                            .max_height(140.0)
+                            .max_height(130.0)
                             .show(ui, |ui| {
                                 for tr in transfers {
                                     ui.horizontal(|ui| {
@@ -2544,17 +3207,20 @@ impl RdeskApp {
                                             TransferDirection::ViewerToHost => "↑",
                                             TransferDirection::HostToViewer => "↓",
                                         };
-                                        ui.label(format!("{dir_lbl} {}", tr.file_name));
+                                        ui.strong(format!("{dir_lbl} {}", tr.file_name));
                                         ui.add(
                                             egui::ProgressBar::new(tr.progress_fraction())
-                                                .desired_width(180.0)
+                                                .desired_width(200.0)
                                                 .show_percentage(),
                                         );
                                         let state_txt = match &tr.state {
                                             TransferState::Hashing => "Hashing...".into(),
                                             TransferState::Active => {
                                                 let res = if tr.resumed_from > 0 {
-                                                    format!(" (resumed from {})", format_size(tr.resumed_from))
+                                                    format!(
+                                                        " (resumed from {})",
+                                                        format_size(tr.resumed_from)
+                                                    )
                                                 } else {
                                                     String::new()
                                                 };
@@ -2589,33 +3255,42 @@ impl RdeskApp {
         if vs.show_chat && vs.connected {
             let mut open = true;
             let mut send_txt: Option<String> = None;
-            egui::Window::new("Session Chat")
+            let title = if vs.host_name.is_empty() {
+                format!("Chat · {}", vs.target_id)
+            } else {
+                format!("Chat · {} ({})", vs.host_name, vs.target_id)
+            };
+            egui::Window::new(title)
+                .id(egui::Id::new("viewer_session_chat_window"))
                 .open(&mut open)
-                .default_width(340.0)
-                .default_height(320.0)
+                .default_width(370.0)
+                .default_height(420.0)
                 .show(ctx, |ui| {
+                    let scroll_h = (ui.available_height() - 48.0).max(160.0);
                     egui::ScrollArea::vertical()
                         .id_salt("viewer_chat_scroll")
-                        .max_height(220.0)
+                        .max_height(scroll_h)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            for m in &vs.chat_messages {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(format!("{}:", m.sender_name));
-                                    ui.label(&m.text);
-                                });
-                            }
+                            render_chat_messages(ui, &vs.chat_messages, &self.config.device_name);
                         });
+                    ui.add_space(6.0);
                     ui.separator();
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let resp = ui.add(
+                        let input_w = (ui.available_width() - 78.0).max(140.0);
+                        let resp = ui.add_sized(
+                            [input_w, 30.0],
                             egui::TextEdit::singleline(&mut vs.chat_draft)
-                                .hint_text("Type a message...")
-                                .desired_width(230.0),
+                                .hint_text("Type a message..."),
                         );
                         let enter =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("Send").clicked() || enter)
+                        let send_btn = egui::Button::new(
+                            egui::RichText::new("Send").strong().color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(37, 99, 235));
+                        if (ui.add_sized([70.0, 30.0], send_btn).clicked() || enter)
                             && !vs.chat_draft.trim().is_empty()
                         {
                             send_txt = Some(vs.chat_draft.trim().to_string());
