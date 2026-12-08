@@ -102,7 +102,7 @@ impl RelayServer {
                 .unwrap_or("/");
             if let Some((ctype, body)) = serve_pwa_asset(req_path) {
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(hdr.as_bytes()).await?;
