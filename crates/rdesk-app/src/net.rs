@@ -2135,6 +2135,8 @@ async fn run_host_incoming_session(
         out_msg_tx.clone(),
     );
     let host_files = crate::files::FileTransferManager::new();
+    // Bytes received per incoming transfer + when progress was last reported to the UI.
+    let mut file_progress: HashMap<u64, (u64, std::time::Instant)> = HashMap::new();
 
     shared.active_host_sessions.write().await.insert(
         session_id,
@@ -2231,6 +2233,15 @@ async fn run_host_incoming_session(
                             worker.send(crate::host_session::HostWorkerCmd::ApplyRemoteClipboard(cb));
                         }
                         Ok(SessionMessage::File(fm)) => {
+                            if granted_permissions.allow_file_transfer {
+                                if let Some(ui_msg) = file_event_for_ui(&fm, &mut file_progress) {
+                                    let _ = host_tx.send(HostEvent::SessionMessage {
+                                        session_id,
+                                        msg: SessionMessage::File(ui_msg),
+                                    });
+                                    repaint();
+                                }
+                            }
                             host_files.handle_message(
                                 fm,
                                 granted_permissions.allow_file_transfer,
@@ -2356,6 +2367,76 @@ async fn send_encrypted(
             .map_err(|_| anyhow!("transport send channel closed"))?;
     }
     Ok(())
+}
+
+/// Lightweight file-transfer notifications for the host UI ("someone is sending you X").
+/// Chunk payloads are never forwarded; progress is reported as `ChunkAck` at most ~4×/s.
+fn file_event_for_ui(
+    fm: &rdesk_core::protocol::FileMessage,
+    progress: &mut HashMap<u64, (u64, std::time::Instant)>,
+) -> Option<rdesk_core::protocol::FileMessage> {
+    use rdesk_core::protocol::{FileMessage, TransferDirection};
+    match fm {
+        FileMessage::Offer { transfer_id, direction: TransferDirection::ViewerToHost, start_offset, .. } => {
+            progress.insert(*transfer_id, (*start_offset, std::time::Instant::now()));
+            Some(fm.clone())
+        }
+        FileMessage::Chunk { transfer_id, offset, data } => {
+            let entry = progress.get_mut(transfer_id)?;
+            entry.0 = entry.0.max(offset + data.len() as u64);
+            if entry.1.elapsed() >= Duration::from_millis(250) {
+                entry.1 = std::time::Instant::now();
+                Some(FileMessage::ChunkAck { transfer_id: *transfer_id, acked_offset: entry.0 })
+            } else {
+                None
+            }
+        }
+        FileMessage::Complete { transfer_id, .. } => {
+            let received = progress.remove(transfer_id).map(|p| p.0);
+            received.map(|_| fm.clone())
+        }
+        FileMessage::Cancel { transfer_id, .. } => {
+            progress.remove(transfer_id);
+            Some(fm.clone())
+        }
+        FileMessage::DownloadRequest { .. } => Some(fm.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod file_ui_event_tests {
+    use super::*;
+    use rdesk_core::protocol::{FileMessage, TransferDirection};
+
+    #[test]
+    fn forwards_offer_progress_complete_but_never_chunk_payloads() {
+        let mut prog = HashMap::new();
+        let offer = FileMessage::Offer {
+            transfer_id: 7,
+            direction: TransferDirection::ViewerToHost,
+            target_path: "a.png".into(),
+            file_name: "a.png".into(),
+            total_size: 100,
+            sha256: [0; 32],
+            start_offset: 0,
+        };
+        assert!(matches!(file_event_for_ui(&offer, &mut prog), Some(FileMessage::Offer { .. })));
+        // Make the next chunk eligible for a progress report.
+        prog.get_mut(&7).unwrap().1 -= Duration::from_secs(1);
+        let chunk = FileMessage::Chunk { transfer_id: 7, offset: 0, data: vec![0; 60] };
+        assert!(matches!(
+            file_event_for_ui(&chunk, &mut prog),
+            Some(FileMessage::ChunkAck { transfer_id: 7, acked_offset: 60 })
+        ));
+        // Throttled: an immediate second chunk produces no UI event.
+        let chunk2 = FileMessage::Chunk { transfer_id: 7, offset: 60, data: vec![0; 40] };
+        assert!(file_event_for_ui(&chunk2, &mut prog).is_none());
+        let done = FileMessage::Complete { transfer_id: 7, sha256: [0; 32] };
+        assert!(matches!(file_event_for_ui(&done, &mut prog), Some(FileMessage::Complete { .. })));
+        // Unknown transfers (e.g. host→viewer acks) are ignored.
+        assert!(file_event_for_ui(&FileMessage::ChunkAck { transfer_id: 9, acked_offset: 1 }, &mut prog).is_none());
+    }
 }
 
 #[cfg(test)]

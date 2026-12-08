@@ -76,6 +76,8 @@ extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventCreate(source: *const c_void) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -130,8 +132,15 @@ const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
 /// Asks macOS for Screen Recording + Accessibility permission (shows the system prompts
 /// the first time). Returns `(screen_ok, accessibility_ok)`.
 pub fn request_host_permissions() -> (bool, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Show the system prompts at most once per app launch; later sessions only check.
+    static PROMPTED: AtomicBool = AtomicBool::new(false);
+    let prompt = !PROMPTED.swap(true, Ordering::SeqCst);
     unsafe {
-        let screen_ok = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess();
+        let screen_ok = CGPreflightScreenCaptureAccess() || (prompt && CGRequestScreenCaptureAccess());
+        if !prompt {
+            return (screen_ok, AXIsProcessTrustedWithOptions(std::ptr::null()));
+        }
         let keys = [kAXTrustedCheckOptionPrompt as *const c_void];
         let values = [kCFBooleanTrue];
         let opts = CFDictionaryCreate(
@@ -310,11 +319,84 @@ unsafe fn grab_display(display: CGDirectDisplayID) -> Result<CapturedFrame> {
         }
     }
     CFRelease(data);
+    // macOS screen images never contain the mouse pointer; draw it so the viewer sees
+    // pointer movement (and so moving the mouse counts as a screen change).
+    draw_cursor(&mut bgra, ow, oh, CGDisplayBounds(display));
     Ok(CapturedFrame {
         width: ow as u32,
         height: oh as u32,
         bgra,
     })
+}
+
+/// Classic arrow pointer: 'B' = black outline, 'W' = white fill, ' ' = transparent.
+const CURSOR_ARROW: [&str; 19] = [
+    "B",
+    "BB",
+    "BWB",
+    "BWWB",
+    "BWWWB",
+    "BWWWWB",
+    "BWWWWWB",
+    "BWWWWWWB",
+    "BWWWWWWWB",
+    "BWWWWWWWWB",
+    "BWWWWWWWWWB",
+    "BWWWWWWBBBBB",
+    "BWWWBWWB",
+    "BWWBBWWB",
+    "BWB  BWWB",
+    "BB   BWWB",
+    "B     BWWB",
+    "      BWWB",
+    "       BB",
+];
+
+fn current_mouse_location() -> Option<CGPoint> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return None;
+        }
+        let p = CGEventGetLocation(ev);
+        CFRelease(ev as CFTypeRef);
+        Some(p)
+    }
+}
+
+fn draw_cursor(bgra: &mut [u8], w: usize, h: usize, bounds: CGRect) {
+    let Some(loc) = current_mouse_location() else { return };
+    if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+        return;
+    }
+    let sx = w as f64 / bounds.size.width;
+    let sy = h as f64 / bounds.size.height;
+    let px = ((loc.x - bounds.origin.x) * sx).round() as i64;
+    let py = ((loc.y - bounds.origin.y) * sy).round() as i64;
+    if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+        return; // pointer is on another display
+    }
+    // One cursor pixel per display point keeps it the same apparent size as locally.
+    let scale = sx.round().max(1.0) as i64;
+    for (ry, row) in CURSOR_ARROW.iter().enumerate() {
+        for (rx, ch) in row.bytes().enumerate() {
+            let color: [u8; 4] = match ch {
+                b'B' => [0, 0, 0, 255],
+                b'W' => [255, 255, 255, 255],
+                _ => continue,
+            };
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    let x = px + rx as i64 * scale + dx;
+                    let y = py + ry as i64 * scale + dy;
+                    if x < w as i64 && y < h as i64 {
+                        let i = (y as usize * w + x as usize) * 4;
+                        bgra[i..i + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -624,5 +706,39 @@ mod tests {
         let m = enumerate_monitors();
         assert!(!m.is_empty());
         assert_eq!(m[0].index, 0);
+    }
+}
+
+#[cfg(test)]
+mod perf_probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn perf_capture_and_encode() {
+        let mut cap = ScreenCapturer::new(0).unwrap();
+        let t = Instant::now();
+        let mut last = None;
+        for _ in 0..20 {
+            let raw = Instant::now();
+            let f = unsafe { grab_display(cap.display) }.unwrap();
+            eprintln!("grab {:?} {}x{}", raw.elapsed(), f.width, f.height);
+            last = Some(f);
+        }
+        eprintln!("capture avg {:?}", t.elapsed() / 20);
+        let f = last.unwrap();
+        let _ = cap.capture_frame(16);
+        let mut enc = crate::codec::VideoEncoder::new(f.width, f.height, 30, 6000).unwrap();
+        eprintln!("encoder {}", enc.backend_name());
+        let t = Instant::now();
+        for i in 0..20 {
+            let mut b = f.bgra.clone();
+            let n = b.len();
+            b[(i * 4097) % n] ^= 0xFF;
+            let e = Instant::now();
+            let _ = enc.encode_bgra(&b, f.width, f.height).unwrap();
+            eprintln!("encode {:?}", e.elapsed());
+        }
+        eprintln!("encode avg {:?}", t.elapsed() / 20);
     }
 }

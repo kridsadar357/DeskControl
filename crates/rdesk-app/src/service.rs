@@ -16,6 +16,11 @@ pub enum HostAgentEventMsg {
         session_id: u64,
         chat: rdesk_core::protocol::ChatMessage,
     },
+    /// File-transfer notification for the GUI (offer / progress / complete / cancel).
+    File {
+        session_id: u64,
+        msg: rdesk_core::protocol::FileMessage,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -381,6 +386,12 @@ mod win_impl {
                                     &mut gui_clients,
                                     HostAgentEventMsg::SessionEnded { session_id, reason },
                                 );
+                            }
+                            crate::net::HostEvent::SessionMessage {
+                                session_id,
+                                msg: rdesk_core::protocol::SessionMessage::File(fm),
+                            } => {
+                                broadcast(&mut gui_clients, HostAgentEventMsg::File { session_id, msg: fm });
                             }
                             crate::net::HostEvent::SessionMessage { session_id, msg } => {
                                 if let rdesk_core::protocol::SessionMessage::Chat(chat) = msg {

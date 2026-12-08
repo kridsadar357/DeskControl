@@ -222,6 +222,54 @@ fn preset_limits(cfg: &AppConfig) -> (u32, u32, u32, u32) {
     }
 }
 
+/// Periodic host video pipeline statistics (logged at info level every 5 s).
+struct LoopStats {
+    since: Instant,
+    captures: u32,
+    frames: u32,
+    bytes: u64,
+    capture: Duration,
+    encode: Duration,
+    queue_full: u32,
+    send_fail: u32,
+}
+
+impl LoopStats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            captures: 0,
+            frames: 0,
+            bytes: 0,
+            capture: Duration::ZERO,
+            encode: Duration::ZERO,
+            queue_full: 0,
+            send_fail: 0,
+        }
+    }
+
+    fn maybe_log(&mut self, cur_fps: u32, cur_kbps: u32) {
+        let secs = self.since.elapsed().as_secs_f32();
+        if secs < 5.0 {
+            return;
+        }
+        let per = |d: Duration, n: u32| d.as_secs_f32() * 1000.0 / n.max(1) as f32;
+        tracing::info!(
+            "host video: sent {:.1} fps, {:.0} kbps | capture {:.1} ms ({} calls) encode {:.1} ms | target {} fps {} kbps | queue_full {} send_fail {}",
+            self.frames as f32 / secs,
+            self.bytes as f32 * 8.0 / 1000.0 / secs,
+            per(self.capture, self.captures),
+            self.captures,
+            per(self.encode, self.frames),
+            cur_fps,
+            cur_kbps,
+            self.queue_full,
+            self.send_fail,
+        );
+        *self = Self::new();
+    }
+}
+
 fn run_capture_encode_loop(
     cfg: AppConfig,
     outbound_tx: mpsc::Sender<SessionMessage>,
@@ -245,9 +293,11 @@ fn run_capture_encode_loop(
     let mut need_keyframe = true;
     let mut last_drop_at = Instant::now() - Duration::from_secs(10);
     let mut last_ramp_at = Instant::now();
+    let mut stats = LoopStats::new();
 
     loop {
         let frame_start = Instant::now();
+        stats.maybe_log(cur_fps, cur_kbps);
 
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -299,7 +349,11 @@ fn run_capture_encode_loop(
         let interval = Duration::from_millis((1000 / cur_fps.max(1)) as u64);
         let cap_timeout = (interval.as_millis() as u32).clamp(16, 60);
 
-        let maybe_frame = match capturer.capture_frame(cap_timeout) {
+        let cap_start = Instant::now();
+        let cap_res = capturer.capture_frame(cap_timeout);
+        stats.capture += cap_start.elapsed();
+        stats.captures += 1;
+        let maybe_frame = match cap_res {
             Ok(CaptureResult::Frame(f)) => Some(f),
             Ok(CaptureResult::Unchanged) => {
                 if !sent_initial || need_keyframe {
@@ -318,6 +372,7 @@ fn run_capture_encode_loop(
         if let Some(frame) = maybe_frame {
             // Reserve 16 slots in outbound_tx for control/input/pong/chat
             if outbound_tx.capacity() <= 16 {
+                stats.queue_full += 1;
                 cur_kbps = ((cur_kbps * 3) / 4).max(min_kbps);
                 cur_fps = cur_fps.saturating_sub(4).max(min_fps);
                 last_drop_at = Instant::now();
@@ -347,8 +402,13 @@ fn run_capture_encode_loop(
                     enc.force_keyframe();
                     need_keyframe = false;
                 }
-                match enc.encode_bgra(&frame.bgra, frame.width, frame.height) {
+                let enc_start = Instant::now();
+                let enc_res = enc.encode_bgra(&frame.bgra, frame.width, frame.height);
+                stats.encode += enc_start.elapsed();
+                match enc_res {
                     Ok(Some(chunk)) => {
+                        stats.frames += 1;
+                        stats.bytes += chunk.data.len() as u64;
                         seq += 1;
                         sent_initial = true;
                         let ts_ms = chrono::Utc::now().timestamp_millis() as u64;
@@ -363,6 +423,7 @@ fn run_capture_encode_loop(
                             data: chunk.data,
                         };
                         if outbound_tx.try_send(SessionMessage::VideoFrame(pkt)).is_err() {
+                            stats.send_fail += 1;
                             cur_kbps = ((cur_kbps * 3) / 4).max(min_kbps);
                             cur_fps = cur_fps.saturating_sub(4).max(min_fps);
                             last_drop_at = Instant::now();

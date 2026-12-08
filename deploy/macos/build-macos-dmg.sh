@@ -14,7 +14,17 @@ cd "$ROOT"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 PKG="target/package"
 APP="$PKG/DeskControl.app"
-SIGN_ID="${SIGN_ID:--}"
+# Signing identity: $SIGN_ID, else the local self-signed identity from
+# create-local-signing-cert.sh (keeps macOS privacy permissions across rebuilds), else ad-hoc.
+if [[ -z "${SIGN_ID:-}" ]]; then
+  if security find-certificate -c "DeskControl Local Signing" >/dev/null 2>&1; then
+    SIGN_ID="DeskControl Local Signing"
+  else
+    SIGN_ID="-"
+    echo "note: ad-hoc signing; run deploy/macos/create-local-signing-cert.sh so Screen Recording /"
+    echo "      Accessibility permissions survive rebuilds."
+  fi
+fi
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
@@ -68,6 +78,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --options runtime --sign "$SIGN_ID" "$APP"
+echo "Signed with: $SIGN_ID"
 
 DMG="$PKG/DeskControl-macos.dmg"
 STAGE="$(mktemp -d)"
