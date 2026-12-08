@@ -5,6 +5,7 @@ interface DeskControlListener {
     fun onSessionEvent(eventJson: String)
     fun onVideoFrame(monitorIndex: Int, width: Int, height: Int, isKeyframe: Boolean, timestampMs: Long, data: ByteArray)
     fun onChat(sender: String, text: String, timestampMs: Long)
+    fun onAudio(sampleRate: Int, channels: Int, timestampMs: Long, pcmData: ByteArray)
 }
 
 object DeskControlNative {
@@ -25,4 +26,9 @@ object DeskControlNative {
     @JvmStatic external fun nativeRequestKeyframe(handle: Long)
     @JvmStatic external fun nativeDisconnect(handle: Long)
     @JvmStatic external fun nativeDestroy(handle: Long)
+    @JvmStatic external fun nativeSetAudio(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeSetBlankScreen(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeSetBlockInput(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeExecCommand(handle: Long, reqId: Long, command: String)
+    @JvmStatic external fun nativeOcrRequest(handle: Long, reqId: Long, monitorIndex: Int)
 }

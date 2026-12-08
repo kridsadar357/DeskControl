@@ -470,6 +470,30 @@ pub enum SessionMessage {
     File(FileMessage),
     Chat(ChatMessage),
     Audio(AudioPacket),
+    ExecCommand {
+        req_id: u64,
+        command: String,
+    },
+    ExecCommandOutput {
+        req_id: u64,
+        stdout: String,
+        stderr: String,
+        exit_code: i32,
+        error: Option<String>,
+    },
+    OcrRequest {
+        req_id: u64,
+        monitor_index: u32,
+        x_norm: f32,
+        y_norm: f32,
+        w_norm: f32,
+        h_norm: f32,
+    },
+    OcrResult {
+        req_id: u64,
+        text: String,
+        error: Option<String>,
+    },
 }
 
 #[cfg(test)]

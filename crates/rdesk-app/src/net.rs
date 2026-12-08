@@ -1798,6 +1798,11 @@ async fn run_host_incoming_session(
                 .map(|(h, p)| verify_password(p, h))
                 .unwrap_or(false);
             if !valid {
+                crate::audit::notify_audit(
+                    cfg.webhook_url.as_deref(),
+                    "AuthFailed",
+                    &format!("Invalid unattended password from {} ({})", client_name, peer_info.peer_id),
+                );
                 let wait = shared
                     .rate_limiter
                     .lock()
@@ -1933,6 +1938,11 @@ async fn run_host_incoming_session(
             match decision {
                 ConsentDecision::Accept(perms) => perms,
                 ConsentDecision::Deny(reason) => {
+                    crate::audit::notify_audit(
+                        cfg.webhook_url.as_deref(),
+                        "AuthDenied",
+                        &format!("Denied {} ({}): {}", client_name, peer_info.peer_id, reason),
+                    );
                     let _ = send_encrypted(
                         &enc,
                         &link.tx,
@@ -1952,6 +1962,11 @@ async fn run_host_incoming_session(
     };
 
     // Rotate OTP after an accepted OTP session for safety
+    crate::audit::notify_audit(
+        cfg.webhook_url.as_deref(),
+        "SessionAccepted",
+        &format!("{} ({}) connected via {}", client_name, peer_info.peer_id, transport),
+    );
     let new_otp = generate_otp();
     *shared.current_otp.write().await = new_otp.clone();
     let _ = host_tx.send(HostEvent::OtpRotated(new_otp));
@@ -1993,6 +2008,7 @@ async fn run_host_incoming_session(
         },
     );
 
+    let audit_peer_desc = format!("{} ({})", client_name, peer_info.peer_id);
     let _ = host_tx.send(HostEvent::SessionStarted(ActiveHostSessionInfo {
         session_id,
         peer_id: peer_info.peer_id,
@@ -2084,6 +2100,72 @@ async fn run_host_incoming_session(
                                 granted_permissions.allow_file_transfer,
                                 out_msg_tx.clone(),
                             );
+                        }
+                        Ok(SessionMessage::ExecCommand { req_id, command }) => {
+                            let tx_out = out_msg_tx.clone();
+                            let wh = cfg.webhook_url.clone();
+                            let peer_desc = audit_peer_desc.clone();
+                            if !granted_permissions.allow_input {
+                                let _ = tx_out.try_send(SessionMessage::ExecCommandOutput {
+                                    req_id,
+                                    stdout: String::new(),
+                                    stderr: String::new(),
+                                    exit_code: -1,
+                                    error: Some("command execution requires input permission".into()),
+                                });
+                            } else {
+                                crate::audit::notify_audit(
+                                    wh.as_deref(),
+                                    "ExecCommand",
+                                    &format!("{peer_desc}: {command}"),
+                                );
+                                tokio::spawn(async move {
+                                    let (exit_code, stdout, stderr) =
+                                        crate::audit::execute_quick_command(command).await;
+                                    let _ = tx_out
+                                        .send(SessionMessage::ExecCommandOutput {
+                                            req_id,
+                                            stdout,
+                                            stderr,
+                                            exit_code,
+                                            error: None,
+                                        })
+                                        .await;
+                                });
+                            }
+                        }
+                        Ok(SessionMessage::OcrRequest {
+                            req_id,
+                            monitor_index,
+                            x_norm,
+                            y_norm,
+                            w_norm,
+                            h_norm,
+                        }) => {
+                            let tx_out = out_msg_tx.clone();
+                            tokio::spawn(async move {
+                                let res = crate::audit::capture_and_ocr(
+                                    monitor_index,
+                                    x_norm,
+                                    y_norm,
+                                    w_norm,
+                                    h_norm,
+                                )
+                                .await;
+                                let msg = match res {
+                                    Ok(text) => SessionMessage::OcrResult {
+                                        req_id,
+                                        text,
+                                        error: None,
+                                    },
+                                    Err(e) => SessionMessage::OcrResult {
+                                        req_id,
+                                        text: String::new(),
+                                        error: Some(e),
+                                    },
+                                };
+                                let _ = tx_out.send(msg).await;
+                            });
                         }
                         Ok(SessionMessage::Disconnect { reason }) => {
                             end_reason = reason;

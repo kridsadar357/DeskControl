@@ -24,6 +24,7 @@ pub struct RdeskMobileCallbacks {
         extern "C" fn(*mut c_void, u32, u32, u32, bool, u64, *const u8, usize),
     >,
     pub on_chat: Option<extern "C" fn(*mut c_void, *const c_char, *const c_char, u64)>,
+    pub on_audio: Option<extern "C" fn(*mut c_void, u32, u16, u64, *const u8, usize)>,
 }
 
 unsafe impl Send for RdeskMobileCallbacks {}
@@ -51,6 +52,18 @@ enum MobileSessionEvent {
     },
     Disconnected {
         reason: String,
+    },
+    ExecCommandOutput {
+        req_id: u64,
+        stdout: String,
+        stderr: String,
+        exit_code: i32,
+        error: Option<String>,
+    },
+    OcrResult {
+        req_id: u64,
+        text: String,
+        error: Option<String>,
     },
 }
 
@@ -561,6 +574,54 @@ async fn run_mobile_session(
             SessionMessage::Chat(c) => {
                 emit_chat(&callbacks, &c);
             }
+            SessionMessage::Audio(pkt) => {
+                if let Some(f) = callbacks.on_audio {
+                    if let Ok(pcm) = zstd::stream::decode_all(pkt.data_zstd.as_slice()) {
+                        if !pcm.is_empty() {
+                            f(
+                                callbacks.user_data,
+                                pkt.sample_rate,
+                                pkt.channels,
+                                pkt.timestamp_ms,
+                                pcm.as_ptr(),
+                                pcm.len(),
+                            );
+                        }
+                    }
+                }
+            }
+            SessionMessage::ExecCommandOutput {
+                req_id,
+                stdout,
+                stderr,
+                exit_code,
+                error,
+            } => {
+                emit_session_event(
+                    &callbacks,
+                    &MobileSessionEvent::ExecCommandOutput {
+                        req_id,
+                        stdout,
+                        stderr,
+                        exit_code,
+                        error,
+                    },
+                );
+            }
+            SessionMessage::OcrResult {
+                req_id,
+                text,
+                error,
+            } => {
+                emit_session_event(
+                    &callbacks,
+                    &MobileSessionEvent::OcrResult {
+                        req_id,
+                        text,
+                        error,
+                    },
+                );
+            }
             SessionMessage::Ping { ts_ms } => {
                 let _ = out_tx.try_send(SessionMessage::Pong { ts_ms });
             }
@@ -786,6 +847,86 @@ pub extern "C" fn rdesk_mobile_request_keyframe(handle: *mut RdeskMobileHandle) 
 }
 
 #[no_mangle]
+pub extern "C" fn rdesk_mobile_set_audio(handle: *mut RdeskMobileHandle, enabled: bool) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    let _ = h
+        .cmd_tx
+        .try_send(MobileCmd::SendSession(SessionMessage::AudioToggle {
+            enabled,
+        }));
+}
+
+#[no_mangle]
+pub extern "C" fn rdesk_mobile_set_blank_screen(handle: *mut RdeskMobileHandle, enabled: bool) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    let _ = h
+        .cmd_tx
+        .try_send(MobileCmd::SendSession(SessionMessage::SetBlankScreen(
+            enabled,
+        )));
+}
+
+#[no_mangle]
+pub extern "C" fn rdesk_mobile_set_block_input(handle: *mut RdeskMobileHandle, enabled: bool) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    let _ = h
+        .cmd_tx
+        .try_send(MobileCmd::SendSession(SessionMessage::SetBlockRemoteInput(
+            enabled,
+        )));
+}
+
+#[no_mangle]
+pub extern "C" fn rdesk_mobile_exec_command(
+    handle: *mut RdeskMobileHandle,
+    req_id: u64,
+    command: *const c_char,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    let cmd = cstr_to_string(command);
+    let _ = h
+        .cmd_tx
+        .try_send(MobileCmd::SendSession(SessionMessage::ExecCommand {
+            req_id,
+            command: cmd,
+        }));
+}
+
+#[no_mangle]
+pub extern "C" fn rdesk_mobile_ocr_request(
+    handle: *mut RdeskMobileHandle,
+    req_id: u64,
+    monitor_index: u32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &*handle };
+    let _ = h
+        .cmd_tx
+        .try_send(MobileCmd::SendSession(SessionMessage::OcrRequest {
+            req_id,
+            monitor_index,
+            x_norm: 0.0,
+            y_norm: 0.0,
+            w_norm: 1.0,
+            h_norm: 1.0,
+        }));
+}
+
+#[no_mangle]
 pub extern "C" fn rdesk_mobile_disconnect(handle: *mut RdeskMobileHandle) {
     if handle.is_null() {
         return;
@@ -1002,6 +1143,7 @@ mod tests {
                 on_session_event: Some(on_ev),
                 on_video_frame: Some(on_frame),
                 on_chat: None,
+                on_audio: None,
             },
         );
         assert!(!handle.is_null());

@@ -1,15 +1,25 @@
 package com.tardev.deskcontrol
 
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -23,11 +33,16 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Callback {
@@ -38,6 +53,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         private const val KEY_TARGET = "target_id"
         private const val KEY_PASSWORD = "password"
         private const val KEY_UNATTENDED = "unattended"
+        private const val KEY_MAC = "wol_mac"
         private const val DEFAULT_RELAY = "wss://rdesk-relay.riki-api.online/ws"
     }
 
@@ -45,15 +61,21 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
     private var nativeHandle: Long = 0L
     private var decoder: H264SurfaceDecoder? = null
     private var surfaceReady = false
+    private var audioTrack: AudioTrack? = null
+    private var audioTrackRate = 0
+    private var audioTrackChannels = 0
 
     // UI views
     private lateinit var homeScroll: ScrollView
     private lateinit var viewerRoot: FrameLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var macroScroll: HorizontalScrollView
     private lateinit var relayStatusTv: TextView
     private lateinit var targetIdEt: EditText
     private lateinit var passwordEt: EditText
     private lateinit var unattendedCb: CheckBox
     private lateinit var relayUrlEt: EditText
+    private lateinit var wolMacEt: EditText
     private lateinit var homeStatusTv: TextView
 
     private lateinit var surfaceView: SurfaceView
@@ -68,12 +90,19 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
     private var connected = false
     private var touchpadMode = true
     private var dragLock = false
+    private var audioEnabled = false
+    private var blankScreen = false
+    private var blockInput = false
     private var cursorX = 0.5f
     private var cursorY = 0.5f
     private var activeMonitor = 0
+    private var monitorCount = 1
+    private var nextToolReqId = 1L
+    private var pendingSharedText: String? = null
     private val chatHistory = mutableListOf<String>()
     private var unreadChats = 0
     private var chatDialogTv: TextView? = null
+    private var toolResultTv: TextView? = null
 
     // Touch gesture state
     private var lastTouchX = 0f
@@ -104,6 +133,28 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         setContentView(root)
 
         initNativeClient()
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            if (!shared.isNullOrEmpty()) {
+                if (connected && nativeHandle != 0L) {
+                    DeskControlNative.nativeUnicodeText(nativeHandle, shared)
+                    Toast.makeText(this, "Sent shared text to remote PC", Toast.LENGTH_SHORT).show()
+                } else {
+                    pendingSharedText = shared
+                    homeStatusTv.setTextColor(Color.parseColor("#93C5FD"))
+                    homeStatusTv.text = "Shared text ready — connect to a PC to send it."
+                }
+            }
+        }
     }
 
     private fun buildHomeView(): ScrollView {
@@ -171,7 +222,16 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             prefs.getString(KEY_RELAY, DEFAULT_RELAY) ?: DEFAULT_RELAY,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         )
+        wolMacEt = styledEdit(
+            "Optional LAN MAC (e.g. AA:BB:CC:DD:EE:FF)",
+            prefs.getString(KEY_MAC, "") ?: "",
+            InputType.TYPE_CLASS_TEXT
+        )
 
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, px(14), 0, 0)
+        }
         val connectBtn = Button(this).apply {
             text = "Connect"
             setTextColor(Color.WHITE)
@@ -179,6 +239,17 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             setPadding(px(16), px(14), px(16), px(14))
             setOnClickListener { onConnectClicked() }
         }
+        val wolBtn = Button(this).apply {
+            text = "Wake (LAN)"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(px(12), px(14), px(12), px(14))
+            setOnClickListener { sendWolFromPhone() }
+        }
+        btnRow.addView(connectBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        btnRow.addView(wolBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = px(8)
+        })
 
         homeStatusTv = TextView(this).apply {
             text = ""
@@ -197,8 +268,9 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         layout.addView(unattendedCb)
         layout.addView(label("RELAY SERVER"))
         layout.addView(relayUrlEt)
-        layout.addView(View(this).apply { minimumHeight = px(14) })
-        layout.addView(connectBtn)
+        layout.addView(label("WAKE-ON-LAN MAC (SAME WIFI LAN)"))
+        layout.addView(wolMacEt)
+        layout.addView(btnRow)
         layout.addView(homeStatusTv)
 
         return ScrollView(this).apply { addView(layout) }
@@ -231,7 +303,6 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // Hidden EditText to capture soft keyboard Thai & English input
         hiddenKbdEt = EditText(this).apply {
             alpha = 0f
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -267,22 +338,6 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         }
         root.addView(hiddenKbdEt, FrameLayout.LayoutParams(1, 1))
 
-        // Top control bar
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#CC0F172A"))
-            setPadding(px(8), px(6), px(8), px(6))
-        }
-
-        sessionTitleTv = TextView(this).apply {
-            text = "Session"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(px(4), 0, px(8), 0)
-        }
-
         fun barBtn(lbl: String, bg: String = "#1E293B", onClick: () -> Unit) = Button(this).apply {
             text = lbl
             textSize = 11f
@@ -296,37 +351,132 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             setOnClickListener { onClick() }
         }
 
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#CC0F172A"))
+            setPadding(px(8), px(6), px(8), px(6))
+        }
+
+        sessionTitleTv = TextView(this).apply {
+            text = "Session"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(px(4), 0, px(6), 0)
+        }
+
         modeBtn = barBtn("Touch") {
             touchpadMode = !touchpadMode
             modeBtn.text = if (touchpadMode) "Touch" else "Direct"
         }
         val kbdBtn = barBtn("Kbd") { toggleKeyboard() }
         chatBtn = barBtn("Chat") { showChatDialog() }
-        val rClickBtn = barBtn("R-Clk") {
-            if (nativeHandle != 0L && connected) {
-                DeskControlNative.nativeMouseButton(nativeHandle, 1, true, cursorX, cursorY, activeMonitor)
-                DeskControlNative.nativeMouseButton(nativeHandle, 1, false, cursorX, cursorY, activeMonitor)
-            }
+        val macroToggleBtn = barBtn("⌘") {
+            macroScroll.visibility = if (macroScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
-        dragBtn = barBtn("Drag") {
-            dragLock = !dragLock
-            dragBtn.setBackgroundColor(Color.parseColor(if (dragLock) "#2563EB" else "#1E293B"))
-        }
+        val toolsBtn = barBtn("Tools") { showToolsDialog() }
         val discBtn = barBtn("✕", "#B91C1C") { disconnectSession(null) }
 
         topBar.addView(sessionTitleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        for (b in listOf(modeBtn, kbdBtn, chatBtn, rClickBtn, dragBtn, discBtn)) {
+        for (b in listOf(modeBtn, kbdBtn, chatBtn, macroToggleBtn, toolsBtn, discBtn)) {
             val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             lp.marginStart = px(4)
             topBar.addView(b, lp)
         }
-
         root.addView(topBar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP
         ))
+
+        // Collapsible Bottom Macro & Quick Keys Bar
+        val macroRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#CC0F172A"))
+            setPadding(px(8), px(6), px(8), px(6))
+        }
+        dragBtn = barBtn("Drag") {
+            dragLock = !dragLock
+            dragBtn.setBackgroundColor(Color.parseColor(if (dragLock) "#2563EB" else "#1E293B"))
+        }
+        val macroButtons = listOf(
+            dragBtn,
+            barBtn("R-Clk") {
+                if (nativeHandle != 0L && connected) {
+                    DeskControlNative.nativeMouseButton(nativeHandle, 1, true, cursorX, cursorY, activeMonitor)
+                    DeskControlNative.nativeMouseButton(nativeHandle, 1, false, cursorX, cursorY, activeMonitor)
+                }
+            },
+            barBtn("Ctrl+C") { sendCombo(listOf(0x11 to false, 0x43 to false)) },
+            barBtn("Ctrl+V") { sendCombo(listOf(0x11 to false, 0x56 to false)) },
+            barBtn("Alt+Tab") { sendCombo(listOf(0x12 to false, 0x09 to false)) },
+            barBtn("Win+D") { sendCombo(listOf(0x5B to true, 0x44 to false)) },
+            barBtn("TaskMgr") { sendCombo(listOf(0x11 to false, 0x10 to false, 0x1B to false)) },
+            barBtn("Win") { sendCombo(listOf(0x5B to true)) },
+            barBtn("Esc") { sendCombo(listOf(0x1B to false)) }
+        )
+        for (b in macroButtons) {
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.marginEnd = px(6)
+            macroRow.addView(b, lp)
+        }
+        macroScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(macroRow)
+        }
+        root.addView(macroScroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ))
+
         return root
+    }
+
+    private fun sendCombo(keys: List<Pair<Int, Boolean>>) {
+        if (!connected || nativeHandle == 0L) return
+        for ((vk, ext) in keys) {
+            DeskControlNative.nativeSendKey(nativeHandle, vk, ext, true)
+        }
+        for ((vk, ext) in keys.asReversed()) {
+            DeskControlNative.nativeSendKey(nativeHandle, vk, ext, false)
+        }
+    }
+
+    private fun sendWolFromPhone() {
+        val macRaw = wolMacEt.text.toString().trim()
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_MAC, macRaw).apply()
+        val hex = macRaw.replace(Regex("[^0-9A-Fa-f]"), "")
+        if (hex.length != 12) {
+            homeStatusTv.setTextColor(Color.parseColor("#F87171"))
+            homeStatusTv.text = "Invalid MAC address (expected 12 hex digits)."
+            return
+        }
+        val macBytes = ByteArray(6) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        val packet = ByteArray(102)
+        for (i in 0 until 6) packet[i] = 0xFF.toByte()
+        for (i in 1..16) System.arraycopy(macBytes, 0, packet, i * 6, 6)
+
+        Thread {
+            try {
+                DatagramSocket().use { sock ->
+                    sock.broadcast = true
+                    val addr = InetAddress.getByName("255.255.255.255")
+                    sock.send(DatagramPacket(packet, packet.size, addr, 9))
+                }
+                mainHandler.post {
+                    homeStatusTv.setTextColor(Color.parseColor("#4ADE80"))
+                    homeStatusTv.text = "Sent Wake-on-LAN packet to $macRaw"
+                }
+            } catch (e: Throwable) {
+                mainHandler.post {
+                    homeStatusTv.setTextColor(Color.parseColor("#F87171"))
+                    homeStatusTv.text = "WoL failed: ${e.message}"
+                }
+            }
+        }.start()
     }
 
     private fun initNativeClient() {
@@ -341,12 +491,14 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         val rawId = targetIdEt.text.toString().replace(Regex("\\D"), "")
         val targetId = rawId.toIntOrNull()
         if (targetId == null || rawId.length < 6) {
+            homeStatusTv.setTextColor(Color.parseColor("#F87171"))
             homeStatusTv.text = "Please enter a valid DeskControl ID."
             return
         }
         val pw = passwordEt.text.toString().trim()
         val unattended = unattendedCb.isChecked
         val relay = relayUrlEt.text.toString().trim().ifEmpty { DEFAULT_RELAY }
+        val mac = wolMacEt.text.toString().trim()
 
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.getString(KEY_RELAY, DEFAULT_RELAY) != relay) {
@@ -357,6 +509,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             .putString(KEY_TARGET, rawId)
             .putString(KEY_PASSWORD, pw)
             .putBoolean(KEY_UNATTENDED, unattended)
+            .putString(KEY_MAC, mac)
             .apply()
 
         homeStatusTv.text = ""
@@ -364,12 +517,15 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         unreadChats = 0
         chatBtn.text = "Chat"
         connected = false
+        audioEnabled = false
+        blankScreen = false
+        blockInput = false
         overlayTv.text = "Connecting to $rawId..."
         overlayTv.visibility = View.VISIBLE
         homeScroll.visibility = View.GONE
         viewerRoot.visibility = View.VISIBLE
 
-        DeskControlNative.nativeConnect(nativeHandle, targetId, unattended, pw, android.os.Build.MODEL)
+        DeskControlNative.nativeConnect(nativeHandle, targetId, unattended, pw, Build.MODEL)
     }
 
     private fun disconnectSession(reason: String?) {
@@ -379,12 +535,24 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         connected = false
         decoder?.release()
         decoder = null
+        releaseAudioTrack()
         hideKeyboard()
         viewerRoot.visibility = View.GONE
         homeScroll.visibility = View.VISIBLE
         if (!reason.isNullOrBlank()) {
+            homeStatusTv.setTextColor(Color.parseColor("#F87171"))
             homeStatusTv.text = reason
         }
+    }
+
+    private fun releaseAudioTrack() {
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (_: Throwable) {}
+        audioTrack = null
+        audioTrackRate = 0
+        audioTrackChannels = 0
     }
 
     private fun toggleKeyboard() {
@@ -403,6 +571,107 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         hiddenKbdEt.clearFocus()
     }
 
+    private fun showToolsDialog() {
+        val items = arrayOf(
+            "Host Audio: ${if (audioEnabled) "ON" else "OFF"}",
+            "Privacy Blank Screen: ${if (blankScreen) "ON" else "OFF"}",
+            "Block Host Input: ${if (blockInput) "ON" else "OFF"}",
+            "Switch Monitor (Current: ${activeMonitor + 1}/$monitorCount)",
+            "⚡ Quick Command (PowerShell)",
+            "🔤 Screen OCR (Copy Text)",
+            "Picture-in-Picture (PiP)",
+            "Send Ctrl+Alt+Del"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Session Tools")
+            .setItems(items) { _, which ->
+                if (!connected || nativeHandle == 0L) return@setItems
+                when (which) {
+                    0 -> {
+                        audioEnabled = !audioEnabled
+                        DeskControlNative.nativeSetAudio(nativeHandle, audioEnabled)
+                        if (!audioEnabled) releaseAudioTrack()
+                    }
+                    1 -> {
+                        blankScreen = !blankScreen
+                        DeskControlNative.nativeSetBlankScreen(nativeHandle, blankScreen)
+                    }
+                    2 -> {
+                        blockInput = !blockInput
+                        DeskControlNative.nativeSetBlockInput(nativeHandle, blockInput)
+                    }
+                    3 -> {
+                        activeMonitor = (activeMonitor + 1) % monitorCount.coerceAtLeast(1)
+                        DeskControlNative.nativeSelectMonitor(nativeHandle, activeMonitor)
+                        Toast.makeText(this, "Switched to Monitor ${activeMonitor + 1}", Toast.LENGTH_SHORT).show()
+                    }
+                    4 -> showQuickCommandDialog()
+                    5 -> {
+                        showToolResultDialog("Screen OCR", "Running Windows OCR...")
+                        DeskControlNative.nativeOcrRequest(nativeHandle, nextToolReqId++, activeMonitor)
+                    }
+                    6 -> {
+                        val params = PictureInPictureParams.Builder()
+                            .setAspectRatio(Rational(16, 9))
+                            .build()
+                        enterPictureInPictureMode(params)
+                    }
+                    7 -> {
+                        // Send Ctrl+Alt+Del shortcut via SendCtrlAltDel or combo
+                        sendCombo(listOf(0x11 to false, 0x12 to false, 0x2E to true))
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showQuickCommandDialog() {
+        val input = EditText(this).apply { hint = "e.g. ipconfig | findstr IPv4" }
+        AlertDialog.Builder(this)
+            .setTitle("Quick PowerShell Command")
+            .setView(input)
+            .setPositiveButton("Run") { _, _ ->
+                val cmd = input.text.toString().trim()
+                if (cmd.isNotEmpty() && nativeHandle != 0L && connected) {
+                    showToolResultDialog("Command Output", "Running: $cmd...")
+                    DeskControlNative.nativeExecCommand(nativeHandle, nextToolReqId++, cmd)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showToolResultDialog(title: String, initialText: String) {
+        val tv = TextView(this).apply {
+            text = initialText
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setPadding(32, 24, 32, 24)
+        }
+        toolResultTv = tv
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(scroll)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("DeskControl", tv.text))
+                toolResultTv = null
+            }
+            .setNegativeButton("Close") { _, _ -> toolResultTv = null }
+            .setOnDismissListener { toolResultTv = null }
+            .show()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        topBar.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        if (isInPictureInPictureMode) {
+            macroScroll.visibility = View.GONE
+        }
+    }
+
     private fun showChatDialog() {
         unreadChats = 0
         chatBtn.text = "Chat"
@@ -418,12 +687,8 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             textSize = 14f
         }
         chatDialogTv = tv
-        val scroll = ScrollView(this).apply {
-            addView(tv)
-        }
-        val input = EditText(this).apply {
-            hint = "Type a message..."
-        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        val input = EditText(this).apply { hint = "Type a message..." }
         box.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (220 * dp).toInt()))
         box.addView(input)
 
@@ -552,10 +817,38 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
                         connected = true
                         val host = obj.optString("host_name", "Remote PC")
                         val sas = obj.optString("sas", "")
+                        val mons = obj.optJSONArray("monitors")
+                        monitorCount = (mons?.length() ?: 1).coerceAtLeast(1)
                         sessionTitleTv.text = "$host · $sas"
                         overlayTv.text = "Waiting for video frame..."
                         if (nativeHandle != 0L) {
                             DeskControlNative.nativeRequestKeyframe(nativeHandle)
+                            pendingSharedText?.let { txt ->
+                                DeskControlNative.nativeUnicodeText(nativeHandle, txt)
+                                pendingSharedText = null
+                                Toast.makeText(this, "Sent shared text!", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    "ExecCommandOutput" -> {
+                        val err = obj.optString("error", "")
+                        val out = listOf(obj.optString("stdout", ""), obj.optString("stderr", ""))
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                        val msg = if (err.isNotBlank() && err != "null") {
+                            "Error: $err"
+                        } else {
+                            "exit ${obj.optInt("exit_code", 0)}\n${out.ifBlank { "(no output)" }}"
+                        }
+                        toolResultTv?.text = msg
+                    }
+                    "OcrResult" -> {
+                        val err = obj.optString("error", "")
+                        val txt = obj.optString("text", "")
+                        toolResultTv?.text = if (err.isNotBlank() && err != "null") {
+                            "OCR Error: $err"
+                        } else {
+                            txt.ifBlank { "(No text detected)" }
                         }
                     }
                     "Disconnected" -> {
@@ -596,6 +889,39 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         }
     }
 
+    override fun onAudio(sampleRate: Int, channels: Int, timestampMs: Long, pcmData: ByteArray) {
+        if (!audioEnabled || pcmData.isEmpty()) return
+        try {
+            if (audioTrack == null || audioTrackRate != sampleRate || audioTrackChannels != channels) {
+                releaseAudioTrack()
+                val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+                val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(chMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes((minBuf * 2).coerceAtLeast(pcmData.size))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                track.play()
+                audioTrack = track
+                audioTrackRate = sampleRate
+                audioTrackChannels = channels
+            }
+            audioTrack?.write(pcmData, 0, pcmData.size)
+        } catch (_: Throwable) {}
+    }
+
     // ---------------- SurfaceHolder.Callback ----------------
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -616,6 +942,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
 
     override fun onDestroy() {
         super.onDestroy()
+        releaseAudioTrack()
         if (nativeHandle != 0L) {
             DeskControlNative.nativeDisconnect(nativeHandle)
             DeskControlNative.nativeDestroy(nativeHandle)

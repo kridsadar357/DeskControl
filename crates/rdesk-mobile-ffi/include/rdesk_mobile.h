@@ -26,6 +26,14 @@ typedef struct RdeskMobileCallbacks {
         size_t len
     );
     void (*on_chat)(void *user_data, const char *sender, const char *text, uint64_t timestamp_ms);
+    void (*on_audio)(
+        void *user_data,
+        uint32_t sample_rate,
+        uint16_t channels,
+        uint64_t timestamp_ms,
+        const uint8_t *pcm_data,
+        size_t len
+    );
 } RdeskMobileCallbacks;
 
 RdeskMobileHandle *rdesk_mobile_create(const char *relay_url, RdeskMobileCallbacks callbacks);
@@ -62,6 +70,11 @@ void rdesk_mobile_send_unicode_text(RdeskMobileHandle *handle, const char *text)
 void rdesk_mobile_send_chat(RdeskMobileHandle *handle, const char *text);
 void rdesk_mobile_select_monitor(RdeskMobileHandle *handle, uint32_t monitor_index);
 void rdesk_mobile_request_keyframe(RdeskMobileHandle *handle);
+void rdesk_mobile_set_audio(RdeskMobileHandle *handle, bool enabled);
+void rdesk_mobile_set_blank_screen(RdeskMobileHandle *handle, bool enabled);
+void rdesk_mobile_set_block_input(RdeskMobileHandle *handle, bool enabled);
+void rdesk_mobile_exec_command(RdeskMobileHandle *handle, uint64_t req_id, const char *command);
+void rdesk_mobile_ocr_request(RdeskMobileHandle *handle, uint64_t req_id, uint32_t monitor_index);
 void rdesk_mobile_disconnect(RdeskMobileHandle *handle);
 void rdesk_mobile_destroy(RdeskMobileHandle *handle);
 

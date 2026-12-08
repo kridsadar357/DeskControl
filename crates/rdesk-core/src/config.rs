@@ -50,6 +50,7 @@ pub struct AppConfig {
     pub device_name: String,
     pub check_updates: bool,
     pub update_manifest_url: String,
+    pub webhook_url: Option<String>,
     pub recent_peers: Vec<RecentPeer>,
 }
 
@@ -72,6 +73,7 @@ impl Default for AppConfig {
             device_name: host,
             check_updates: true,
             update_manifest_url: "https://rdesk-relay.riki-api.online/update.json".to_string(),
+            webhook_url: None,
             recent_peers: Vec::new(),
         }
     }

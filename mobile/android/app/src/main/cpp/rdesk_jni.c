@@ -10,6 +10,7 @@ typedef struct {
     jmethodID on_session_event;
     jmethodID on_video_frame;
     jmethodID on_chat;
+    jmethodID on_audio;
 } JniBridgeCtx;
 
 static JNIEnv *attach_env(JavaVM *jvm, int *did_attach) {
@@ -78,6 +79,26 @@ static void cb_chat(void *ud, const char *sender, const char *text, uint64_t ts)
     if (det) (*ctx->jvm)->DetachCurrentThread(ctx->jvm);
 }
 
+static void cb_audio(
+    void *ud, uint32_t sample_rate, uint16_t channels, uint64_t ts,
+    const uint8_t *pcm, size_t len
+) {
+    JniBridgeCtx *ctx = (JniBridgeCtx *)ud;
+    int det = 0;
+    JNIEnv *env = attach_env(ctx->jvm, &det);
+    if (!env) return;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)pcm);
+        (*env)->CallVoidMethod(
+            env, ctx->callback_obj, ctx->on_audio,
+            (jint)sample_rate, (jint)channels, (jlong)ts, arr
+        );
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    if (det) (*ctx->jvm)->DetachCurrentThread(ctx->jvm);
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_tardev_deskcontrol_DeskControlNative_nativeCreate(
     JNIEnv *env, jclass clazz, jstring relay_url, jobject callback_obj
@@ -91,6 +112,7 @@ Java_com_tardev_deskcontrol_DeskControlNative_nativeCreate(
     ctx->on_session_event = (*env)->GetMethodID(env, cb_cls, "onSessionEvent", "(Ljava/lang/String;)V");
     ctx->on_video_frame = (*env)->GetMethodID(env, cb_cls, "onVideoFrame", "(IIIZJ[B)V");
     ctx->on_chat = (*env)->GetMethodID(env, cb_cls, "onChat", "(Ljava/lang/String;Ljava/lang/String;J)V");
+    ctx->on_audio = (*env)->GetMethodID(env, cb_cls, "onAudio", "(IIJ[B)V");
 
     const char *url_c = (*env)->GetStringUTFChars(env, relay_url, NULL);
     RdeskMobileCallbacks cbs = {
@@ -99,6 +121,7 @@ Java_com_tardev_deskcontrol_DeskControlNative_nativeCreate(
         .on_session_event = cb_session_event,
         .on_video_frame = cb_video_frame,
         .on_chat = cb_chat,
+        .on_audio = cb_audio,
     };
     RdeskMobileHandle *h = rdesk_mobile_create(url_c, cbs);
     (*env)->ReleaseStringUTFChars(env, relay_url, url_c);
@@ -193,4 +216,40 @@ JNIEXPORT void JNICALL
 Java_com_tardev_deskcontrol_DeskControlNative_nativeDestroy(JNIEnv *env, jclass clazz, jlong handle) {
     (void)env; (void)clazz;
     rdesk_mobile_destroy((RdeskMobileHandle *)(uintptr_t)handle);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeSetAudio(JNIEnv *env, jclass clazz, jlong handle, jboolean enabled) {
+    (void)env; (void)clazz;
+    rdesk_mobile_set_audio((RdeskMobileHandle *)(uintptr_t)handle, enabled);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeSetBlankScreen(JNIEnv *env, jclass clazz, jlong handle, jboolean enabled) {
+    (void)env; (void)clazz;
+    rdesk_mobile_set_blank_screen((RdeskMobileHandle *)(uintptr_t)handle, enabled);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeSetBlockInput(JNIEnv *env, jclass clazz, jlong handle, jboolean enabled) {
+    (void)env; (void)clazz;
+    rdesk_mobile_set_block_input((RdeskMobileHandle *)(uintptr_t)handle, enabled);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeExecCommand(
+    JNIEnv *env, jclass clazz, jlong handle, jlong req_id, jstring command
+) {
+    (void)clazz;
+    const char *c_str = (*env)->GetStringUTFChars(env, command, NULL);
+    rdesk_mobile_exec_command((RdeskMobileHandle *)(uintptr_t)handle, (uint64_t)req_id, c_str);
+    (*env)->ReleaseStringUTFChars(env, command, c_str);
+}
+
+JNIEXPORT void JNICALL
+Java_com_tardev_deskcontrol_DeskControlNative_nativeOcrRequest(
+    JNIEnv *env, jclass clazz, jlong handle, jlong req_id, jint monitor_index
+) {
+    (void)env; (void)clazz;
+    rdesk_mobile_ocr_request((RdeskMobileHandle *)(uintptr_t)handle, (uint64_t)req_id, (uint32_t)monitor_index);
 }

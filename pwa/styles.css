@@ -620,3 +620,16 @@ input:focus { border-color: #3b82f6; }
 .file-badge.dir { color: #fbbf24; }
 .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files-status { padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; }
+.tools-output {
+  flex: 1;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #e2e8f0;
+  background: rgba(5, 8, 15, 0.85);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

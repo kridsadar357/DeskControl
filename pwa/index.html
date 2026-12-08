@@ -55,7 +55,28 @@
         <button id="connect-btn" type="submit" class="btn-primary">Connect</button>
       </form>
       <p id="connect-error" class="error-text hidden"></p>
-    </section>
+      <!-- Quick Command & OCR Tools Drawer -->
+    <aside id="tools-drawer" class="files-drawer hidden">
+      <div class="chat-head">
+        <strong>⚡ Quick Command &amp; OCR</strong>
+        <div class="files-actions">
+          <button id="tools-copy-btn" type="button" class="btn-ghost-sm">Copy</button>
+          <button id="close-tools-btn" type="button" class="drawer-close-btn" aria-label="Close tools">✕</button>
+        </div>
+      </div>
+      <div class="files-nav" style="flex-wrap:wrap;">
+        <button type="button" class="btn-ghost-sm" data-cmd="ipconfig">ipconfig</button>
+        <button type="button" class="btn-ghost-sm" data-cmd="whoami">whoami</button>
+        <button type="button" class="btn-ghost-sm" data-cmd="Get-Service rdesk">Service</button>
+        <button type="button" class="btn-primary-sm" id="run-ocr-btn">🔤 OCR Screen</button>
+      </div>
+      <pre id="tools-output" class="tools-output">Ready. Enter a PowerShell command or tap OCR Screen.</pre>
+      <form id="cmd-form" class="chat-form">
+        <input id="cmd-input" type="text" placeholder="PowerShell command..." autocomplete="off" />
+        <button type="submit" class="btn-primary-sm">Run</button>
+      </form>
+    </aside>
+  </section>
 
     <section class="card">
       <div class="recent-header">
@@ -65,7 +86,28 @@
       <div id="recent-list" class="recent-list">
         <p class="muted">No recent connections yet.</p>
       </div>
-    </section>
+      <!-- Quick Command & OCR Tools Drawer -->
+    <aside id="tools-drawer" class="files-drawer hidden">
+      <div class="chat-head">
+        <strong>⚡ Quick Command &amp; OCR</strong>
+        <div class="files-actions">
+          <button id="tools-copy-btn" type="button" class="btn-ghost-sm">Copy</button>
+          <button id="close-tools-btn" type="button" class="drawer-close-btn" aria-label="Close tools">✕</button>
+        </div>
+      </div>
+      <div class="files-nav" style="flex-wrap:wrap;">
+        <button type="button" class="btn-ghost-sm" data-cmd="ipconfig">ipconfig</button>
+        <button type="button" class="btn-ghost-sm" data-cmd="whoami">whoami</button>
+        <button type="button" class="btn-ghost-sm" data-cmd="Get-Service rdesk">Service</button>
+        <button type="button" class="btn-primary-sm" id="run-ocr-btn">🔤 OCR Screen</button>
+      </div>
+      <pre id="tools-output" class="tools-output">Ready. Enter a PowerShell command or tap OCR Screen.</pre>
+      <form id="cmd-form" class="chat-form">
+        <input id="cmd-input" type="text" placeholder="PowerShell command..." autocomplete="off" />
+        <button type="submit" class="btn-primary-sm">Run</button>
+      </form>
+    </aside>
+  </section>
 
     <footer class="home-footer">
       <div>Tip: In Safari/Chrome, tap <strong>Share → Add to Home Screen</strong> to install as an app.</div>
@@ -135,12 +177,33 @@
         <span class="pop-label">Monitor</span>
         <select id="monitor-select" class="tb-select"></select>
       </div>
+      <div class="pop-row">
+        <span class="pop-label">Host Audio</span>
+        <button id="audio-btn" type="button" class="btn-ghost-sm">Off</button>
+      </div>
+      <div class="pop-row">
+        <span class="pop-label">Privacy Blank</span>
+        <button id="blank-btn" type="button" class="btn-ghost-sm">Off</button>
+      </div>
+      <div class="pop-row">
+        <span class="pop-label">Block Input</span>
+        <button id="block-input-btn" type="button" class="btn-ghost-sm">Off</button>
+      </div>
+      <div class="pop-row">
+        <button id="open-cmd-btn" type="button" class="btn-ghost-sm" style="flex:1;">⚡ Quick Cmd</button>
+        <button id="open-ocr-btn" type="button" class="btn-ghost-sm" style="flex:1;">🔤 OCR Screen</button>
+      </div>
     </div>
 
     <!-- Collapsible Floating Bottom Quick Keys Pill -->
     <div id="mobile-keys-bar" class="mobile-keys-bar hidden">
       <button type="button" class="key-chip" id="drag-lock-btn">Drag: Off</button>
       <button type="button" class="key-chip" id="right-click-btn">R-Click</button>
+      <button type="button" class="key-chip" data-combo="ctrl+c">Ctrl+C</button>
+      <button type="button" class="key-chip" data-combo="ctrl+v">Ctrl+V</button>
+      <button type="button" class="key-chip" data-combo="alt+tab">Alt+Tab</button>
+      <button type="button" class="key-chip" data-combo="win+d">Win+D</button>
+      <button type="button" class="key-chip" data-combo="taskmgr">TaskMgr</button>
       <button type="button" class="key-chip" data-vk="0x5B" data-ext="1">Win</button>
       <button type="button" class="key-chip" data-vk="0x1B">Esc</button>
       <button type="button" class="key-chip" data-vk="0x09">Tab</button>
@@ -200,6 +263,27 @@
       </div>
       <div id="files-list" class="files-list"></div>
       <div id="files-status" class="files-status muted">Tap a folder to open, or Download a file.</div>
+    </aside>
+    <!-- Quick Command & OCR Tools Drawer -->
+    <aside id="tools-drawer" class="files-drawer hidden">
+      <div class="chat-head">
+        <strong>⚡ Quick Command &amp; OCR</strong>
+        <div class="files-actions">
+          <button id="tools-copy-btn" type="button" class="btn-ghost-sm">Copy</button>
+          <button id="close-tools-btn" type="button" class="drawer-close-btn" aria-label="Close tools">✕</button>
+        </div>
+      </div>
+      <div class="files-nav" style="flex-wrap:wrap;">
+        <button type="button" class="btn-ghost-sm" data-cmd="ipconfig">ipconfig</button>
+        <button type="button" class="btn-ghost-sm" data-cmd="whoami">whoami</button>
+        <button type="button" class="btn-ghost-sm" data-cmd="Get-Service rdesk">Service</button>
+        <button type="button" class="btn-primary-sm" id="run-ocr-btn">🔤 OCR Screen</button>
+      </div>
+      <pre id="tools-output" class="tools-output">Ready. Enter a PowerShell command or tap OCR Screen.</pre>
+      <form id="cmd-form" class="chat-form">
+        <input id="cmd-input" type="text" placeholder="PowerShell command..." autocomplete="off" />
+        <button type="submit" class="btn-primary-sm">Run</button>
+      </form>
     </aside>
   </section>
 

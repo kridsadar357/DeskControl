@@ -191,8 +191,23 @@ export function encodeVersioned(kind, msg) {
         w.u32(msg.targetBitrateKbps || 0);
         w.u32(msg.targetFps || 0);
         break;
+      case 'SetBlockRemoteInput':
+        w.u32(8);
+        w.bool(!!msg.enabled);
+        break;
+      case 'SetBlankScreen':
+        w.u32(9);
+        w.bool(!!msg.enabled);
+        break;
+      case 'LockHostScreen':
+        w.u32(10);
+        break;
       case 'SendCtrlAltDel':
         w.u32(12);
+        break;
+      case 'AudioToggle':
+        w.u32(13);
+        w.bool(!!msg.enabled);
         break;
       case 'Disconnect':
         w.u32(15);
@@ -220,6 +235,20 @@ export function encodeVersioned(kind, msg) {
       case 'File':
         w.u32(19);
         encodeFileMessage(w, msg.file);
+        break;
+      case 'ExecCommand':
+        w.u32(22);
+        w.u64(msg.reqId);
+        w.str(msg.command);
+        break;
+      case 'OcrRequest':
+        w.u32(24);
+        w.u64(msg.reqId);
+        w.u32(msg.monitorIndex || 0);
+        w.f32(msg.xNorm ?? 0);
+        w.f32(msg.yNorm ?? 0);
+        w.f32(msg.wNorm ?? 1);
+        w.f32(msg.hNorm ?? 1);
         break;
       default:
         throw new Error(`Unsupported SessionMessage encode: ${msg.type}`);
@@ -381,6 +410,32 @@ export function decodeVersioned(kind, bytes) {
         return { type: 'File', file: decodeFileMessage(r) };
       case 20: // Chat
         return { type: 'Chat', chat: { id: r.u64(), senderName: r.str(), text: r.str(), timestampMs: r.u64() } };
+      case 21: // Audio
+        return {
+          type: 'Audio',
+          packet: {
+            sampleRate: r.u32(),
+            channels: r.u16(),
+            timestampMs: r.u64(),
+            dataZstd: new Uint8Array(r.bytes()),
+          },
+        };
+      case 23: // ExecCommandOutput
+        return {
+          type: 'ExecCommandOutput',
+          reqId: r.u64(),
+          stdout: r.str(),
+          stderr: r.str(),
+          exitCode: r.i32(),
+          error: r.optStr(),
+        };
+      case 25: // OcrResult
+        return {
+          type: 'OcrResult',
+          reqId: r.u64(),
+          text: r.str(),
+          error: r.optStr(),
+        };
       default:
         return { type: 'Other', tag };
     }

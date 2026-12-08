@@ -468,6 +468,7 @@ pub struct RdeskApp {
     settings_new_password: String,
     settings_check_updates: bool,
     settings_update_url: String,
+    settings_webhook_url: String,
     settings_status: Option<String>,
 
     // Update checker state
@@ -552,6 +553,7 @@ impl RdeskApp {
             settings_unattended_enabled: config.unattended_enabled,
             settings_check_updates: config.check_updates,
             settings_update_url: config.update_manifest_url.clone(),
+            settings_webhook_url: config.webhook_url.clone().unwrap_or_default(),
             data_dir,
             identity,
             config,
@@ -1566,6 +1568,40 @@ impl RdeskApp {
                                     .password(true)
                                     .hint_text("Leave blank to keep existing password"),
                             );
+                            ui.add_space(10.0);
+                            ui.label("Security Alert Webhook URL (Discord / Telegram / Slack)");
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::TextEdit::singleline(&mut self.settings_webhook_url)
+                                    .hint_text("https://discord.com/api/webhooks/... or https://api.telegram.org/bot.../sendMessage?chat_id=..."),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Test Webhook").clicked() {
+                                    let url = self.settings_webhook_url.trim().to_string();
+                                    if url.is_empty() {
+                                        self.settings_status = Some("Enter a Webhook URL first.".into());
+                                    } else {
+                                        let url_c = url.clone();
+                                        self.rt.spawn(async move {
+                                            let _ = crate::audit::send_webhook_alert(
+                                                &url_c,
+                                                "TestAlert",
+                                                "Test notification from DeskControl",
+                                            )
+                                            .await;
+                                        });
+                                        self.settings_status = Some("Test webhook sent.".into());
+                                    }
+                                }
+                                if ui.button("Open Audit Log").clicked() {
+                                    let path = crate::audit::audit_log_path();
+                                    if !path.exists() {
+                                        crate::audit::append_audit_log("AuditLog", "Opened log file");
+                                    }
+                                    let _ = webbrowser::open(&format!("file:///{}", path.display()));
+                                }
+                            });
                             ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new(format!(
@@ -1811,6 +1847,8 @@ impl RdeskApp {
                             self.config.check_updates = self.settings_check_updates;
                             self.config.update_manifest_url =
                                 self.settings_update_url.trim().to_string();
+                            let wh = self.settings_webhook_url.trim().to_string();
+                            self.config.webhook_url = if wh.is_empty() { None } else { Some(wh) };
 
                             let mut err = None;
                             if !self.settings_new_password.is_empty() {

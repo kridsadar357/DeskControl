@@ -325,7 +325,11 @@ function startConnect(targetId) {
     channel: null,
     peer: null,
     connected: false,
-    permissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: false },
+    permissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: true },
+    audioEnabled: false,
+    blankScreen: false,
+    blockInput: false,
+    nextToolReqId: 1,
     monitors: [],
     activeMonitor: 0,
     cursorX: 0.5,
@@ -439,7 +443,7 @@ function handleSessionBytes(packet) {
         mode: unattendedChk.checked ? 'Unattended' : 'Attended',
         password: pw.length ? pw : null,
         clientName: STORAGE_UNATTENDED_NOTE,
-        requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: false },
+        requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: true },
       });
     } catch (e) {
       teardownSession(`Handshake failed: ${e.message}`);
@@ -500,6 +504,21 @@ function handleSessionMessage(msg) {
     }
   } else if (msg.type === 'File') {
     handleFileMessage(msg.file);
+  } else if (msg.type === 'Audio') {
+    handleAudioPacket(msg.packet);
+  } else if (msg.type === 'ExecCommandOutput') {
+    if (msg.error) {
+      toolsOutputEl.textContent = `Error: ${msg.error}`;
+    } else {
+      const out = [msg.stdout, msg.stderr].filter((s) => s && s.trim()).join('\n');
+      toolsOutputEl.textContent = `$ exit ${msg.exitCode}\n${out || '(no output)'}`;
+    }
+  } else if (msg.type === 'OcrResult') {
+    if (msg.error) {
+      toolsOutputEl.textContent = `OCR Error: ${msg.error}`;
+    } else {
+      toolsOutputEl.textContent = msg.text ? msg.text : '(No text detected on screen)';
+    }
   } else if (msg.type === 'Disconnect') {
     teardownSession(msg.reason || 'Disconnected by host');
   }
@@ -1106,6 +1125,160 @@ document.querySelectorAll('.key-chip[data-vk]').forEach((btn) => {
     sendVk(Number(btn.dataset.vk), btn.dataset.ext === '1');
   };
 });
+
+function sendCombo(vks) {
+  for (const [vk, ext] of vks) {
+    sendSession({ type: 'Input', event: { type: 'Key', vk, scanCode: 0, extended: !!ext, pressed: true } });
+  }
+  for (let i = vks.length - 1; i >= 0; i--) {
+    const [vk, ext] = vks[i];
+    sendSession({ type: 'Input', event: { type: 'Key', vk, scanCode: 0, extended: !!ext, pressed: false } });
+  }
+}
+
+document.querySelectorAll('.key-chip[data-combo]').forEach((btn) => {
+  btn.onclick = () => {
+    if (!session || !session.connected) return;
+    const c = btn.dataset.combo;
+    if (c === 'ctrl+c') sendCombo([[0x11, false], [0x43, false]]);
+    else if (c === 'ctrl+v') sendCombo([[0x11, false], [0x56, false]]);
+    else if (c === 'alt+tab') sendCombo([[0x12, false], [0x09, false]]);
+    else if (c === 'win+d') sendCombo([[0x5B, true], [0x44, false]]);
+    else if (c === 'taskmgr') sendCombo([[0x11, false], [0x10, false], [0x1B, false]]);
+  };
+});
+
+const audioBtn = document.getElementById('audio-btn');
+const blankBtn = document.getElementById('blank-btn');
+const blockInputBtn = document.getElementById('block-input-btn');
+const toolsDrawer = document.getElementById('tools-drawer');
+const toolsOutputEl = document.getElementById('tools-output');
+const cmdForm = document.getElementById('cmd-form');
+const cmdInput = document.getElementById('cmd-input');
+
+let audioCtx = null;
+let audioNextTime = 0;
+let fzstdDecompress = null;
+
+async function ensureAudioDecoder() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC({ sampleRate: 48000 });
+  }
+  if (audioCtx && audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
+  if (!fzstdDecompress) {
+    try {
+      const mod = await import('https://esm.sh/fzstd@0.1.1');
+      fzstdDecompress = mod.decompress;
+    } catch (_) {
+      fzstdDecompress = null;
+    }
+  }
+}
+
+function handleAudioPacket(pkt) {
+  if (!session || !session.audioEnabled || !audioCtx || !fzstdDecompress) return;
+  try {
+    const pcmBytes = fzstdDecompress(pkt.dataZstd);
+    const ch = Math.max(1, pkt.channels || 2);
+    const samples = Math.floor(pcmBytes.byteLength / (2 * ch));
+    if (samples <= 0) return;
+    const dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+    const buf = audioCtx.createBuffer(ch, samples, pkt.sampleRate || 48000);
+    for (let c = 0; c < ch; c++) {
+      const chan = buf.getChannelData(c);
+      for (let i = 0; i < samples; i++) {
+        chan[i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+      }
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    if (audioNextTime < now || audioNextTime > now + 0.3) audioNextTime = now + 0.02;
+    src.start(audioNextTime);
+    audioNextTime += buf.duration;
+  } catch (_) {}
+}
+
+audioBtn.onclick = async () => {
+  if (!session || !session.connected) return;
+  session.audioEnabled = !session.audioEnabled;
+  audioBtn.textContent = session.audioEnabled ? 'On' : 'Off';
+  audioBtn.classList.toggle('active', session.audioEnabled);
+  if (session.audioEnabled) await ensureAudioDecoder();
+  sendSession({ type: 'AudioToggle', enabled: session.audioEnabled });
+};
+
+blankBtn.onclick = () => {
+  if (!session || !session.connected) return;
+  session.blankScreen = !session.blankScreen;
+  blankBtn.textContent = session.blankScreen ? 'On' : 'Off';
+  blankBtn.classList.toggle('active', session.blankScreen);
+  sendSession({ type: 'SetBlankScreen', enabled: session.blankScreen });
+};
+
+blockInputBtn.onclick = () => {
+  if (!session || !session.connected) return;
+  session.blockInput = !session.blockInput;
+  blockInputBtn.textContent = session.blockInput ? 'On' : 'Off';
+  blockInputBtn.classList.toggle('active', session.blockInput);
+  sendSession({ type: 'SetBlockRemoteInput', enabled: session.blockInput });
+};
+
+function openToolsDrawer() {
+  hideKeyboard();
+  closeChat();
+  filesDrawer.classList.add('hidden');
+  morePopover.classList.add('hidden');
+  toolsDrawer.classList.remove('hidden');
+}
+
+document.getElementById('open-cmd-btn').onclick = () => openToolsDrawer();
+document.getElementById('open-ocr-btn').onclick = () => {
+  openToolsDrawer();
+  runOcr();
+};
+document.getElementById('close-tools-btn').onclick = () => toolsDrawer.classList.add('hidden');
+document.getElementById('tools-copy-btn').onclick = () => {
+  navigator.clipboard?.writeText(toolsOutputEl.textContent || '').catch(() => {});
+};
+document.getElementById('run-ocr-btn').onclick = () => runOcr();
+
+function runOcr() {
+  if (!session || !session.connected) return;
+  toolsOutputEl.textContent = 'Running Windows OCR on current monitor...';
+  sendSession({
+    type: 'OcrRequest',
+    reqId: session.nextToolReqId++,
+    monitorIndex: session.activeMonitor || 0,
+    xNorm: 0, yNorm: 0, wNorm: 1, hNorm: 1,
+  });
+}
+
+function runQuickCmd(cmd) {
+  if (!session || !session.connected || !cmd.trim()) return;
+  toolsOutputEl.textContent = `Running: ${cmd}...`;
+  sendSession({
+    type: 'ExecCommand',
+    reqId: session.nextToolReqId++,
+    command: cmd.trim(),
+  });
+}
+
+toolsDrawer.querySelectorAll('[data-cmd]').forEach((btn) => {
+  btn.onclick = () => runQuickCmd(btn.dataset.cmd);
+});
+
+cmdForm.onsubmit = (e) => {
+  e.preventDefault();
+  const cmd = cmdInput.value.trim();
+  if (!cmd) return;
+  cmdInput.value = '';
+  runQuickCmd(cmd);
+};
 
 document.getElementById('cad-btn').onclick = () => {
   if (session && session.connected) sendSession({ type: 'SendCtrlAltDel' });
