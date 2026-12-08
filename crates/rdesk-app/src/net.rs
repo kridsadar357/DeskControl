@@ -1549,6 +1549,11 @@ async fn run_viewer_connect(
                             format!("Rate limited by host; try again in {retry_after_secs}s");
                         break;
                     }
+                    AuthStatus::TotpRequired => {
+                        disconnect_reason =
+                            "Host requires 2FA code (enter as password|123456)".into();
+                        break;
+                    }
                 },
                 Ok(SessionMessage::Disconnect { reason }) => {
                     disconnect_reason = reason;
@@ -1838,10 +1843,53 @@ async fn run_host_incoming_session(
                 return;
             }
             if cfg.totp_enabled {
+                let supplied_code = match totp_code {
+                    Some(c) if !c.trim().is_empty() => Some(c),
+                    _ => {
+                        // Interactive 2FA challenge after password succeeds
+                        let _ = send_encrypted(
+                            &enc,
+                            &link.tx,
+                            &SessionMessage::AuthStatusUpdate {
+                                status: AuthStatus::TotpRequired,
+                                permissions: requested_permissions,
+                                monitors: Vec::new(),
+                                host_name: host_name.clone(),
+                                host_os: host_os.clone(),
+                            },
+                        )
+                        .await;
+
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                        let mut received_code: Option<String> = None;
+                        loop {
+                            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match tokio::time::timeout(rem, link.rx.recv()).await {
+                                Ok(Some(pkt)) => {
+                                    if let Ok(Some(plain)) = dec.decrypt_packet(&pkt) {
+                                        match decode_versioned::<SessionMessage>(&plain) {
+                                            Ok(SessionMessage::TotpResponse { code }) => {
+                                                received_code = Some(code);
+                                                break;
+                                            }
+                                            Ok(SessionMessage::Disconnect { .. }) => return,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        received_code
+                    }
+                };
                 let totp_ok = cfg
                     .totp_secret
                     .as_deref()
-                    .zip(totp_code.as_deref())
+                    .zip(supplied_code.as_deref())
                     .map(|(sec, code)| rdesk_core::crypto::verify_totp(sec, code))
                     .unwrap_or(false);
                 if !totp_ok {

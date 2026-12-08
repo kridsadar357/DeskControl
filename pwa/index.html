@@ -3,149 +3,127 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b0f17" />
+  <meta name="theme-color" content="#09090b" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="DeskControl" />
-  <title>DeskControl Mobile</title>
+  <title>DeskControl</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Home / Connect View -->
-  <main id="home-view" class="home-view">
-    <header class="home-header">
-      <div class="brand">
-        <img src="/icon-192.png" alt="DeskControl" class="brand-logo" />
+  <!-- Home Shell (Precision Console + 2 Bottom Tabs) -->
+  <main id="home-view" class="home-shell">
+    <header class="topbar">
+      <div class="brand-row">
+        <img src="/icon-192.png" alt="DeskControl" class="brand-mark" />
         <div>
-          <div class="brand-title-row">
-            <h1>DeskControl</h1>
-            <span class="badge-tag">PWA</span>
-          </div>
-          <p class="subtitle">E2E Encrypted Remote Desktop</p>
+          <div class="brand-name">DeskControl</div>
+          <div class="brand-sub">ID <span id="my-peer-id" class="mono">---</span></div>
         </div>
       </div>
-      <div id="relay-pill" class="status-pill connecting">
+      <div id="relay-pill" class="conn-badge connecting">
         <span class="dot"></span>
-        <span id="relay-status-text">Connecting...</span>
+        <span id="relay-status-text">Connecting</span>
       </div>
     </header>
 
-    <section class="card hero-card">
-      <div class="card-head-row">
-        <span class="card-label">CONNECT TO REMOTE PC</span>
-        <span class="device-chip">ID: <code id="my-peer-id">---</code></span>
-      </div>
-      <form id="connect-form" class="connect-form">
-        <div class="input-group">
-          <input id="remote-id" type="tel" inputmode="numeric" placeholder="000 000 000" autocomplete="off" required />
+    <!-- TAB 1: Remote Control -->
+    <section id="tab-control" class="tab-pane">
+      <form id="connect-form" class="console-box">
+        <div class="console-field">
+          <label for="remote-id" class="field-caption">Target Workstation ID</label>
+          <input id="remote-id" class="id-display-input" type="tel" inputmode="numeric" placeholder="000 000 000" autocomplete="off" required />
         </div>
-        <div class="pw-row">
-          <div class="pw-wrap">
-            <input id="remote-pw" type="password" placeholder="Password (OTP or Unattended)" autocomplete="current-password" />
-            <button id="toggle-pw-btn" type="button" class="eye-btn" aria-label="Show password">Show</button>
+        <div class="console-divider"></div>
+        <div class="console-creds">
+          <div class="pw-inline">
+            <input id="remote-pw" type="password" placeholder="Access password or OTP" autocomplete="current-password" />
+            <button id="toggle-pw-btn" type="button" class="text-btn">Show</button>
           </div>
-          <label class="switch-chip">
+          <label class="toggle-pill">
             <input id="unattended-chk" type="checkbox" />
             <span>Unattended</span>
           </label>
         </div>
-        <div class="input-group">
-          <input id="remote-totp" type="tel" inputmode="numeric" maxlength="6" placeholder="2FA Code (6 digits, if enabled)" autocomplete="one-time-code" />
-        </div>
-        <button id="connect-btn" type="submit" class="btn-primary">Connect</button>
+        <button id="connect-btn" type="submit" class="cta-btn">Connect Session</button>
       </form>
-      <p id="connect-error" class="error-text hidden"></p>
-      <!-- Quick Command & OCR Tools Drawer -->
-    <aside id="tools-drawer" class="files-drawer hidden">
-      <div class="chat-head">
-        <strong>⚡ Quick Command &amp; OCR</strong>
-        <div class="files-actions">
-          <button id="tools-copy-btn" type="button" class="btn-ghost-sm">Copy</button>
-          <button id="close-tools-btn" type="button" class="drawer-close-btn" aria-label="Close tools">✕</button>
-        </div>
-      </div>
-      <div class="files-nav" style="flex-wrap:wrap;">
-        <button type="button" class="btn-ghost-sm" data-cmd="ipconfig">ipconfig</button>
-        <button type="button" class="btn-ghost-sm" data-cmd="whoami">whoami</button>
-        <button type="button" class="btn-ghost-sm" data-cmd="Get-Service rdesk">Service</button>
-        <button type="button" class="btn-primary-sm" id="run-ocr-btn">🔤 OCR Screen</button>
-      </div>
-      <pre id="tools-output" class="tools-output">Ready. Enter a PowerShell command or tap OCR Screen.</pre>
-      <form id="cmd-form" class="chat-form">
-        <input id="cmd-input" type="text" placeholder="PowerShell command..." autocomplete="off" />
-        <button type="submit" class="btn-primary-sm">Run</button>
-      </form>
-    </aside>
-  </section>
+      <p id="connect-error" class="error-banner hidden"></p>
 
-    <section class="card" id="account-card">
-      <div class="recent-header">
-        <span class="card-label">ACCOUNT &amp; CLOUD ADDRESS BOOK</span>
-        <span id="account-badge" class="device-chip">Guest</span>
+      <div class="section-bar">
+        <span class="section-title">Workstations</span>
+        <button id="refresh-presence-btn" type="button" class="link-btn">Refresh</button>
       </div>
-      <div id="account-logged-out">
-        <div class="pw-row" style="margin-bottom:8px;">
-          <input id="acc-user" type="text" placeholder="Username" autocomplete="username" />
-          <input id="acc-pass" type="password" placeholder="Password" autocomplete="current-password" />
-        </div>
-        <div style="display:flex;gap:8px;">
-          <button id="acc-login-btn" type="button" class="btn-primary-sm" style="flex:1;">Login</button>
-          <button id="acc-reg-btn" type="button" class="btn-ghost-sm" style="flex:1;">Register</button>
-        </div>
+      <div id="recent-list" class="device-list">
+        <p class="empty-note">No saved or recent devices yet.</p>
       </div>
-      <div id="account-logged-in" class="hidden">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-          <span id="acc-welcome" class="muted" style="font-size:13px;"></span>
-          <div style="display:flex;gap:6px;">
-            <button id="acc-sync-btn" type="button" class="btn-ghost-sm">Sync</button>
-            <button id="acc-logout-btn" type="button" class="btn-ghost-sm">Logout</button>
-          </div>
-        </div>
-        <div id="cloud-devices-list" class="recent-list"></div>
-      </div>
-      <p id="acc-status" class="muted" style="font-size:12px;margin:6px 0 0;"></p>
     </section>
 
-    <section class="card">
-      <div class="recent-header">
-        <span class="card-label">RECENT CONNECTIONS</span>
-        <button id="refresh-presence-btn" type="button" class="btn-ghost-sm">Refresh</button>
-      </div>
-      <div id="recent-list" class="recent-list">
-        <p class="muted">No recent connections yet.</p>
-      </div>
-      <!-- Quick Command & OCR Tools Drawer -->
-    <aside id="tools-drawer" class="files-drawer hidden">
-      <div class="chat-head">
-        <strong>⚡ Quick Command &amp; OCR</strong>
-        <div class="files-actions">
-          <button id="tools-copy-btn" type="button" class="btn-ghost-sm">Copy</button>
-          <button id="close-tools-btn" type="button" class="drawer-close-btn" aria-label="Close tools">✕</button>
+    <!-- TAB 2: User Account & Apps -->
+    <section id="tab-account" class="tab-pane hidden">
+      <div class="console-box">
+        <div class="acc-head">
+          <div>
+            <div class="field-caption">Cloud Account</div>
+            <div id="acc-welcome" class="acc-title">Sign in to sync devices</div>
+          </div>
+          <span id="account-badge" class="mono-tag">Guest</span>
         </div>
-      </div>
-      <div class="files-nav" style="flex-wrap:wrap;">
-        <button type="button" class="btn-ghost-sm" data-cmd="ipconfig">ipconfig</button>
-        <button type="button" class="btn-ghost-sm" data-cmd="whoami">whoami</button>
-        <button type="button" class="btn-ghost-sm" data-cmd="Get-Service rdesk">Service</button>
-        <button type="button" class="btn-primary-sm" id="run-ocr-btn">🔤 OCR Screen</button>
-      </div>
-      <pre id="tools-output" class="tools-output">Ready. Enter a PowerShell command or tap OCR Screen.</pre>
-      <form id="cmd-form" class="chat-form">
-        <input id="cmd-input" type="text" placeholder="PowerShell command..." autocomplete="off" />
-        <button type="submit" class="btn-primary-sm">Run</button>
-      </form>
-    </aside>
-  </section>
 
-    <footer class="home-footer">
-      <div>Tip: In Safari/Chrome, tap <strong>Share → Add to Home Screen</strong> to install as an app.</div>
-      <div style="margin-top:8px;">
-        <a href="/download" class="guide-link">ดาวน์โหลดแอป Windows &amp; คู่มือใช้งาน PWA →</a>
+        <div id="account-logged-out" class="acc-form">
+          <div class="acc-inputs">
+            <input id="acc-user" type="text" placeholder="Username" autocomplete="username" />
+            <input id="acc-pass" type="password" placeholder="Password" autocomplete="current-password" />
+          </div>
+          <div class="acc-actions">
+            <button id="acc-login-btn" type="button" class="cta-btn">Sign In</button>
+            <button id="acc-reg-btn" type="button" class="ghost-btn">Create Account</button>
+          </div>
+        </div>
+
+        <div id="account-logged-in" class="hidden">
+          <div class="acc-actions" style="margin-top:10px;">
+            <button id="acc-sync-btn" type="button" class="ghost-btn" style="flex:1;">Sync Now</button>
+            <button id="acc-logout-btn" type="button" class="ghost-btn danger-text" style="flex:1;">Sign Out</button>
+          </div>
+        </div>
+        <p id="acc-status" class="status-note"></p>
       </div>
-    </footer>
+
+      <div id="cloud-section" class="hidden">
+        <div class="section-bar">
+          <span class="section-title">Synced Address Book</span>
+        </div>
+        <div id="cloud-devices-list" class="device-list"></div>
+      </div>
+
+      <div class="section-bar">
+        <span class="section-title">Apps &amp; Setup</span>
+      </div>
+      <div class="device-list">
+        <a href="/download" class="device-item nav-item">
+          <div>
+            <div class="dev-name">Desktop &amp; Android Downloads</div>
+            <div class="dev-sub">Windows (.exe), Android (.apk) &amp; PWA guide</div>
+          </div>
+          <span class="arrow">→</span>
+        </a>
+      </div>
+    </section>
+
+    <!-- Bottom Tab Navigation -->
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button id="nav-control-btn" type="button" class="nav-tab active">
+        <span class="nav-ico">⌘</span>
+        <span>Remote Control</span>
+      </button>
+      <button id="nav-account-btn" type="button" class="nav-tab">
+        <span class="nav-ico">◎</span>
+        <span>User Account</span>
+      </button>
+    </nav>
   </main>
 
   <!-- Active Remote Session View (Full-Bleed) -->
@@ -158,6 +136,14 @@
           <h2 id="overlay-title">Connecting...</h2>
           <p id="overlay-stage" class="muted">Establishing Noise_XX E2E tunnel...</p>
           <p id="overlay-sas" class="sas-box hidden"></p>
+
+          <!-- Interactive 2FA Prompt shown only when host requires TOTP -->
+          <form id="totp-challenge-form" class="totp-box hidden">
+            <label for="totp-challenge-input" class="field-caption">Authenticator 6-Digit Code</label>
+            <input id="totp-challenge-input" class="totp-input" type="tel" inputmode="numeric" maxlength="6" placeholder="••••••" autocomplete="one-time-code" required />
+            <button type="submit" class="cta-btn">Verify &amp; Enter</button>
+          </form>
+
           <button id="cancel-connect-btn" type="button" class="btn-danger">Cancel</button>
         </div>
       </div>
@@ -182,10 +168,8 @@
       </div>
     </header>
 
-    <!-- Floating Reveal Pill when top bar is hidden -->
     <button id="show-bar-btn" type="button" class="show-bar-pill hidden">DeskControl · Menu</button>
 
-    <!-- Options Popover (Quality, Touchpad/Direct, Monitor, SAS) -->
     <div id="more-popover" class="more-popover hidden">
       <div class="pop-row">
         <span class="pop-label">Security SAS</span>
@@ -226,7 +210,6 @@
       </div>
     </div>
 
-    <!-- Collapsible Floating Bottom Quick Keys Pill -->
     <div id="mobile-keys-bar" class="mobile-keys-bar hidden">
       <button type="button" class="key-chip" id="drag-lock-btn">Drag: Off</button>
       <button type="button" class="key-chip" id="right-click-btn">R-Click</button>
@@ -243,13 +226,9 @@
       <button type="button" class="key-chip danger-chip" id="cad-btn">Ctrl+Alt+Del</button>
     </div>
 
-    <!-- Hidden input for native iOS/Android Thai & English keyboard -->
     <input id="kbd-input" type="text" class="kbd-hidden" readonly autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" />
-
-    <!-- Floating "hide keyboard" pill, pinned just above the soft keyboard -->
     <button id="kbd-hide-pill" type="button" class="kbd-hide-pill hidden">⌄ ซ่อนคีย์บอร์ด</button>
 
-    <!-- One-time gesture hint -->
     <div id="gesture-hint" class="gesture-hint hidden">
       <div class="gh-title">วิธีใช้งานแบบสัมผัส</div>
       <ul>
@@ -258,10 +237,9 @@
         <li><b>แตะ 2 ครั้งแล้วลากค้าง</b> = คลิกลาก (หรือเปิด Drag ใน ⌘)</li>
         <li><b>ลาก 2 นิ้ว</b> = เลื่อน · <b>บีบ 2 นิ้ว</b> = ซูม</li>
       </ul>
-      <button id="gesture-hint-ok" type="button" class="btn-primary-sm">เข้าใจแล้ว</button>
+      <button id="gesture-hint-ok" type="button" class="cta-btn">เข้าใจแล้ว</button>
     </div>
 
-    <!-- Chat Drawer -->
     <aside id="chat-drawer" class="chat-drawer hidden">
       <div class="chat-head">
         <strong>Session Chat</strong>
@@ -274,7 +252,6 @@
       </form>
     </aside>
 
-    <!-- File Transfer Drawer -->
     <aside id="files-drawer" class="files-drawer hidden">
       <div class="chat-head">
         <strong>Remote Files</strong>
@@ -295,7 +272,7 @@
       <div id="files-list" class="files-list"></div>
       <div id="files-status" class="files-status muted">Tap a folder to open, or Download a file.</div>
     </aside>
-    <!-- Quick Command & OCR Tools Drawer -->
+
     <aside id="tools-drawer" class="files-drawer hidden">
       <div class="chat-head">
         <strong>⚡ Quick Command &amp; OCR</strong>

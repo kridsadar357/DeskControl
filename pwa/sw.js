@@ -1,4 +1,4 @@
-const CACHE_NAME = 'deskcontrol-pwa-v13';
+const CACHE_NAME = 'deskcontrol-pwa-v14';
 const ASSETS = [
   '/',
   '/styles.css',

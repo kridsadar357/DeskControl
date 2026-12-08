@@ -239,6 +239,7 @@ pub enum AuthStatus {
     Denied(String),
     InvalidCredentials { retry_after_secs: u32 },
     RateLimited { retry_after_secs: u32 },
+    TotpRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -494,6 +495,9 @@ pub enum SessionMessage {
         req_id: u64,
         text: String,
         error: Option<String>,
+    },
+    TotpResponse {
+        code: String,
     },
 }
 

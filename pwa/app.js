@@ -40,8 +40,9 @@ const myPeerIdEl = document.getElementById('my-peer-id');
 const connectForm = document.getElementById('connect-form');
 const remoteIdInput = document.getElementById('remote-id');
 const remotePwInput = document.getElementById('remote-pw');
-const remoteTotpInput = document.getElementById('remote-totp');
 const unattendedChk = document.getElementById('unattended-chk');
+const totpChallengeForm = document.getElementById('totp-challenge-form');
+const totpChallengeInput = document.getElementById('totp-challenge-input');
 const connectErrorEl = document.getElementById('connect-error');
 const recentListEl = document.getElementById('recent-list');
 const refreshPresenceBtn = document.getElementById('refresh-presence-btn');
@@ -181,21 +182,21 @@ function saveRecent(peerId, hostName, fp) {
 function renderRecent() {
   const list = loadRecent();
   if (list.length === 0) {
-    recentListEl.innerHTML = '<p class="muted">No recent connections yet.</p>';
+    recentListEl.innerHTML = '<p class="empty-note">No saved or recent devices yet.</p>';
     return;
   }
   recentListEl.innerHTML = '';
   for (const p of list) {
     const row = document.createElement('div');
-    row.className = 'recent-item';
+    row.className = 'device-item';
     const isOn = onlinePeers.has(p.peerId);
     row.innerHTML = `
-      <div class="recent-meta">
-        <div class="recent-title">
+      <div class="dev-meta">
+        <div class="dev-title">
           <span class="peer-dot ${isOn ? 'online' : ''}"></span>
           <span>${escapeHtml(p.alias)}</span>
         </div>
-        <div class="recent-sub">${formatPeerId(p.peerId)}${p.fp ? ' · ' + escapeHtml(p.fp) : ''}</div>
+        <div class="dev-sub">${formatPeerId(p.peerId)}${p.fp ? ' · ' + escapeHtml(p.fp) : ''}</div>
       </div>
       <button type="button" class="btn-primary-sm">Connect</button>
     `;
@@ -399,6 +400,7 @@ function teardownSession(errorMsg) {
   chatDrawer.classList.add('hidden');
   chatDrawer.classList.remove('kbd-open');
   filesDrawer.classList.add('hidden');
+  if (totpChallengeForm) totpChallengeForm.classList.add('hidden');
   gestureHint.classList.add('hidden');
   hideKeyboard();
   if (errorMsg) showConnectError(errorMsg);
@@ -439,14 +441,13 @@ function handleSessionBytes(packet) {
       overlayStageEl.textContent = 'Authenticating...';
 
       const pw = remotePwInput.value.trim();
-      const totp = remoteTotpInput ? remoteTotpInput.value.trim() : '';
       sendSession({
         type: 'AuthRequest',
         mode: unattendedChk.checked ? 'Unattended' : 'Attended',
         password: pw.length ? pw : null,
         clientName: STORAGE_UNATTENDED_NOTE,
         requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: true },
-        totpCode: totp.length ? totp : null,
+        totpCode: null,
       });
     } catch (e) {
       teardownSession(`Handshake failed: ${e.message}`);
@@ -469,8 +470,17 @@ function handleSessionMessage(msg) {
   if (msg.type === 'AuthStatusUpdate') {
     const st = msg.status;
     if (st.type === 'WaitingHostConsent') {
+      if (totpChallengeForm) totpChallengeForm.classList.add('hidden');
       overlayStageEl.textContent = 'Waiting for host user to click Accept...';
+    } else if (st.type === 'TotpRequired') {
+      overlayStageEl.textContent = '2FA Verification Required';
+      if (totpChallengeForm && totpChallengeInput) {
+        totpChallengeForm.classList.remove('hidden');
+        totpChallengeInput.value = '';
+        setTimeout(() => totpChallengeInput.focus(), 60);
+      }
     } else if (st.type === 'Accepted') {
+      if (totpChallengeForm) totpChallengeForm.classList.add('hidden');
       session.connected = true;
       session.permissions = msg.permissions;
       session.monitors = msg.monitors || [];
@@ -1425,7 +1435,33 @@ const accUserEl = document.getElementById('acc-user');
 const accPassEl = document.getElementById('acc-pass');
 const accWelcomeEl = document.getElementById('acc-welcome');
 const accStatusEl = document.getElementById('acc-status');
+const cloudSectionEl = document.getElementById('cloud-section');
 const cloudDevicesList = document.getElementById('cloud-devices-list');
+const tabControl = document.getElementById('tab-control');
+const tabAccount = document.getElementById('tab-account');
+const navControlBtn = document.getElementById('nav-control-btn');
+const navAccountBtn = document.getElementById('nav-account-btn');
+
+function switchHomeTab(tab) {
+  const isControl = tab === 'control';
+  tabControl.classList.toggle('hidden', !isControl);
+  tabAccount.classList.toggle('hidden', isControl);
+  navControlBtn.classList.toggle('active', isControl);
+  navAccountBtn.classList.toggle('active', !isControl);
+}
+navControlBtn.onclick = () => switchHomeTab('control');
+navAccountBtn.onclick = () => switchHomeTab('account');
+
+if (totpChallengeForm) {
+  totpChallengeForm.onsubmit = (e) => {
+    e.preventDefault();
+    const code = (totpChallengeInput?.value || '').trim();
+    if (!code || !session) return;
+    totpChallengeForm.classList.add('hidden');
+    overlayStageEl.textContent = 'Verifying 2FA code...';
+    sendSession({ type: 'TotpResponse', code });
+  };
+}
 
 let cloudAccount = null;
 
@@ -1446,29 +1482,32 @@ function renderAccountUi() {
     accBadge.textContent = cloudAccount.username;
     accLoggedOutEl.classList.add('hidden');
     accLoggedInEl.classList.remove('hidden');
+    if (cloudSectionEl) cloudSectionEl.classList.remove('hidden');
     accWelcomeEl.textContent = `Signed in as ${cloudAccount.username}`;
     renderCloudDevices(cloudAccount.devices || []);
   } else {
     accBadge.textContent = 'Guest';
     accLoggedOutEl.classList.remove('hidden');
     accLoggedInEl.classList.add('hidden');
+    if (cloudSectionEl) cloudSectionEl.classList.add('hidden');
+    accWelcomeEl.textContent = 'Sign in to sync devices';
   }
 }
 
 function renderCloudDevices(devices) {
   cloudDevicesList.innerHTML = '';
   if (!devices.length) {
-    cloudDevicesList.innerHTML = '<p class="muted">No synced devices yet. Connect to a PC to save it.</p>';
+    cloudDevicesList.innerHTML = '<p class="empty-note">No synced devices yet. Connect to a PC to save it.</p>';
     return;
   }
   for (const d of devices) {
     const pid = parseInt(d.peer_id, 10);
     const row = document.createElement('div');
-    row.className = 'recent-item';
+    row.className = 'device-item';
     row.innerHTML = `
-      <div class="recent-meta">
-        <div class="recent-name"><strong>${escapeHtml(d.alias || formatPeerId(pid))}</strong></div>
-        <div class="recent-id">${formatPeerId(pid)}</div>
+      <div class="dev-meta">
+        <div class="dev-name">${escapeHtml(d.alias || formatPeerId(pid))}</div>
+        <div class="dev-sub">${formatPeerId(pid)}</div>
       </div>
       <div style="display:flex;gap:6px;">
         <button type="button" class="btn-primary-sm connect-cloud">Connect</button>
@@ -1476,6 +1515,7 @@ function renderCloudDevices(devices) {
       </div>
     `;
     row.querySelector('.connect-cloud').onclick = () => {
+      switchHomeTab('control');
       remoteIdInput.value = formatPeerId(pid);
       const saved = loadSavedCreds()[String(pid)];
       if (saved) {

@@ -565,6 +565,15 @@ async fn run_mobile_session(
                     );
                     break;
                 }
+                AuthStatus::TotpRequired => {
+                    emit_session_event(
+                        &callbacks,
+                        &MobileSessionEvent::Disconnected {
+                            reason: "2FA code required (enter in 2FA field)".into(),
+                        },
+                    );
+                    break;
+                }
             },
             SessionMessage::VideoFrame(vf) => {
                 if vf.codec == VideoCodec::H264AnnexB {

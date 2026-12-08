@@ -251,6 +251,10 @@ export function encodeVersioned(kind, msg) {
         w.f32(msg.wNorm ?? 1);
         w.f32(msg.hNorm ?? 1);
         break;
+      case 'TotpResponse':
+        w.u32(26);
+        w.str(msg.code || '');
+        break;
       default:
         throw new Error(`Unsupported SessionMessage encode: ${msg.type}`);
     }
@@ -369,6 +373,7 @@ export function decodeVersioned(kind, bytes) {
         else if (stTag === 2) status = { type: 'Denied', reason: r.str() };
         else if (stTag === 3) status = { type: 'InvalidCredentials', retryAfterSecs: r.u32() };
         else if (stTag === 4) status = { type: 'RateLimited', retryAfterSecs: r.u32() };
+        else if (stTag === 5) status = { type: 'TotpRequired' };
         const permissions = readPermissions(r);
         const monCount = r.u64();
         const monitors = [];
