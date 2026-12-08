@@ -52,7 +52,41 @@ impl TransferStatus {
     }
 }
 
+#[cfg(windows)]
+fn active_console_user_downloads_dir() -> Option<PathBuf> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+
+    unsafe {
+        let session_id = WTSGetActiveConsoleSessionId();
+        if session_id == 0xFFFF_FFFF {
+            return None;
+        }
+        let mut token = HANDLE::default();
+        if WTSQueryUserToken(session_id, &mut token).is_err() {
+            return None;
+        }
+        let result = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), token);
+        let _ = CloseHandle(token);
+        let raw = result.ok()?;
+        let path_str = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        let path = PathBuf::from(path_str?);
+        if path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+}
+
 pub fn default_download_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = active_console_user_downloads_dir() {
+        return dir;
+    }
     UserDirs::new()
         .and_then(|u| {
             u.download_dir()
