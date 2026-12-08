@@ -1414,9 +1414,7 @@ function haptic(ms = 12) {
   try { if (navigator.vibrate) navigator.vibrate(ms); } catch (_) { /* ignore */ }
 }
 
-renderRecent();
-initAccountUi();
-connectRelay();
+// Initialized at bottom of file after all DOM refs are declared
 
 // ---------------- Account Login & Cloud Address Book Sync ----------------
 const ACC_STORAGE_KEY = 'deskcontrol_pwa_account_v1';
@@ -1593,3 +1591,7 @@ function initAccountUi() {
     renderAccountUi();
   };
 }
+
+renderRecent();
+initAccountUi();
+connectRelay();
