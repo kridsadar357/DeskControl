@@ -218,3 +218,100 @@ try {{
     }
     Ok(stdout.trim().to_string())
 }
+
+pub fn relay_ws_to_http_base(relay_ws: &str) -> String {
+    let trimmed = relay_ws.trim().trim_end_matches('/');
+    let without_ws = trimmed.strip_suffix("/ws").unwrap_or(trimmed);
+    if let Some(rest) = without_ws.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = without_ws.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        without_ws.to_string()
+    }
+}
+
+pub async fn http_json_call(
+    method: &str,
+    full_url: &str,
+    bearer: Option<&str>,
+    body_json: Option<&str>,
+) -> Result<(u16, serde_json::Value)> {
+    let parsed = url::Url::parse(full_url.trim())
+        .map_err(|e| anyhow!("invalid URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("URL missing host"))?
+        .to_string();
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("unsupported URL scheme"))?;
+
+    let mut path_and_query = parsed.path().to_string();
+    if path_and_query.is_empty() {
+        path_and_query = "/".into();
+    }
+    if let Some(q) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+
+    let body = body_json.unwrap_or("");
+    let auth_hdr = bearer
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let ctype_hdr = if body_json.is_some() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    } else {
+        String::new()
+    };
+    let req = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: DeskControl/0.1\r\n{auth_hdr}{ctype_hdr}Connection: close\r\n\r\n{body}"
+    );
+
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(8),
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| anyhow!("connect timed out"))??;
+
+    let mut resp = Vec::new();
+    if scheme == "https" {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| anyhow!("invalid TLS host: {host}"))?;
+        let mut tls = connector.connect(server_name, tcp).await?;
+        tls.write_all(req.as_bytes()).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(8), tls.read_to_end(&mut resp)).await;
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req.as_bytes()).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(8), tcp.read_to_end(&mut resp)).await;
+    }
+
+    let split_pos = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
+    let head = String::from_utf8_lossy(&resp[..split_pos]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_bytes = &resp[split_pos + 4..];
+    let val: serde_json::Value =
+        serde_json::from_slice(body_bytes).unwrap_or_else(|_| serde_json::json!({}));
+    Ok((status, val))
+}

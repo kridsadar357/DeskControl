@@ -225,6 +225,7 @@ async fn relay_routes_noise_e2e_handshake_and_healthcheck() {
         password: Some(secret_pw.into()),
         client_name: "viewer-pc".into(),
         requested_permissions: SessionPermissions::default(),
+        totp_code: None,
     };
     for pkt in v_enc.encrypt_message(&auth_req).unwrap() {
         assert!(!pkt.windows(secret_pw.len()).any(|w| w == secret_pw.as_bytes()));

@@ -484,12 +484,23 @@ async fn run_mobile_session(
         }
     });
 
+    let (clean_pw, totp_code) = match password {
+        Some(raw) => {
+            if let Some((p, t)) = raw.split_once('|') {
+                (Some(p.to_string()), Some(t.trim().to_string()))
+            } else {
+                (Some(raw), None)
+            }
+        }
+        None => (None, None),
+    };
     let _ = out_tx
         .send(SessionMessage::AuthRequest {
             mode,
-            password,
+            password: clean_pw,
             client_name,
             requested_permissions: SessionPermissions::default(),
+            totp_code,
         })
         .await;
 

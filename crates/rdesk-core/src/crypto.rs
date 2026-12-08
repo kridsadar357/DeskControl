@@ -583,6 +583,177 @@ impl AuthRateLimiter {
     }
 }
 
+// ---------------- RFC 6238 TOTP (HMAC-SHA1 + Base32) ----------------
+
+const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+pub fn generate_totp_secret() -> String {
+    let mut raw = [0u8; 20];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    base32_encode(&raw)
+}
+
+pub fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for &b in data {
+        buf = (buf << 8) | (b as u32);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(B32_ALPHABET[((buf >> bits) & 0x1F) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(B32_ALPHABET[((buf << (5 - bits)) & 0x1F) as usize] as char);
+    }
+    out
+}
+
+pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for ch in input.bytes() {
+        if ch == b'=' || ch == b' ' || ch == b'-' {
+            continue;
+        }
+        let upper = ch.to_ascii_uppercase();
+        let val = B32_ALPHABET.iter().position(|&c| c == upper)? as u32;
+        buf = (buf << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let h = sha1_digest(key);
+        k_block[..20].copy_from_slice(&h);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 20);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+pub fn totp_code(secret_b32: &str, unix_secs: u64) -> Option<String> {
+    let key = base32_decode(secret_b32)?;
+    let counter = unix_secs / 30;
+    let hash = hmac_sha1(&key, &counter.to_be_bytes());
+    let offset = (hash[19] & 0x0F) as usize;
+    let bin = ((hash[offset] as u32 & 0x7F) << 24)
+        | ((hash[offset + 1] as u32) << 16)
+        | ((hash[offset + 2] as u32) << 8)
+        | (hash[offset + 3] as u32);
+    Some(format!("{:06}", bin % 1_000_000))
+}
+
+pub fn verify_totp_at(secret_b32: &str, code: &str, unix_secs: u64) -> bool {
+    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean.len() != 6 {
+        return false;
+    }
+    for delta in [-30i64, 0, 30] {
+        let t = (unix_secs as i64 + delta).max(0) as u64;
+        if totp_code(secret_b32, t).as_deref() == Some(clean.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    verify_totp_at(secret_b32, code, now)
+}
+
+pub fn totp_otpauth_uri(account_label: &str, secret_b32: &str) -> String {
+    format!(
+        "otpauth://totp/DeskControl:{}?secret={}&issuer=DeskControl&digits=6&period=30",
+        url::form_urlencoded::byte_serialize(account_label.as_bytes()).collect::<String>(),
+        secret_b32
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,5 +869,20 @@ mod tests {
         assert!(rl.check_allowed("peer1").is_err());
         rl.record_success("peer1");
         assert!(rl.check_allowed("peer1").is_ok());
+    }
+
+    #[test]
+    fn totp_rfc6238_and_roundtrip() {
+        // RFC 6238 SHA-1 test vector: secret "12345678901234567890" at t=59 => 94287082 (mod 10^6 = 287082)
+        let b32 = base32_encode(b"12345678901234567890");
+        assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        assert_eq!(totp_code(&b32, 59).as_deref(), Some("287082"));
+        assert!(verify_totp_at(&b32, "287082", 59));
+        assert!(verify_totp_at(&b32, "287082", 89)); // +1 step tolerance
+        assert!(!verify_totp_at(&b32, "000000", 59));
+
+        let sec = generate_totp_secret();
+        let code = totp_code(&sec, 1_700_000_000).unwrap();
+        assert!(verify_totp_at(&sec, &code, 1_700_000_000));
     }
 }

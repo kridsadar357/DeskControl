@@ -1458,11 +1458,22 @@ async fn run_viewer_connect(
 
     // Send encrypted AuthRequest
     let client_name = shared.config.read().await.device_name.clone();
+    let (clean_pw, parsed_totp) = match password {
+        Some(raw) => {
+            if let Some((p, t)) = raw.split_once('|') {
+                (Some(p.to_string()), Some(t.trim().to_string()))
+            } else {
+                (Some(raw), None)
+            }
+        }
+        None => (None, None),
+    };
     let auth_req = SessionMessage::AuthRequest {
         mode,
-        password,
+        password: clean_pw,
         client_name,
         requested_permissions,
+        totp_code: parsed_totp,
     };
     if send_encrypted(&enc, &link.tx, &auth_req).await.is_err() {
         emit(ViewerEvent::Disconnected {
@@ -1744,6 +1755,7 @@ async fn run_host_incoming_session(
         password,
         client_name,
         requested_permissions,
+        totp_code,
     } = auth_msg
     else {
         return;
@@ -1824,6 +1836,43 @@ async fn run_host_incoming_session(
                 )
                 .await;
                 return;
+            }
+            if cfg.totp_enabled {
+                let totp_ok = cfg
+                    .totp_secret
+                    .as_deref()
+                    .zip(totp_code.as_deref())
+                    .map(|(sec, code)| rdesk_core::crypto::verify_totp(sec, code))
+                    .unwrap_or(false);
+                if !totp_ok {
+                    crate::audit::notify_audit(
+                        cfg.webhook_url.as_deref(),
+                        "TotpFailed",
+                        &format!("Invalid/missing 2FA TOTP code from {} ({})", client_name, peer_info.peer_id),
+                    );
+                    let wait = shared
+                        .rate_limiter
+                        .lock()
+                        .unwrap()
+                        .record_failure(&rl_key)
+                        .unwrap_or(2);
+                    let _ = send_encrypted(
+                        &enc,
+                        &link.tx,
+                        &SessionMessage::AuthStatusUpdate {
+                            status: AuthStatus::Denied(
+                                "2FA authenticator code required or invalid".into(),
+                            ),
+                            permissions: requested_permissions,
+                            monitors: Vec::new(),
+                            host_name,
+                            host_os,
+                        },
+                    )
+                    .await;
+                    let _ = wait;
+                    return;
+                }
             }
             shared.rate_limiter.lock().unwrap().record_success(&rl_key);
             if cfg.unattended_trusted_only && !cfg.trusted_peers.contains(&peer_info.peer_id) {

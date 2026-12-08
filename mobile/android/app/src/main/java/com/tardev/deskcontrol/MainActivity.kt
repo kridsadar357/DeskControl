@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioAttributes
@@ -42,7 +43,9 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.URL
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Callback {
@@ -54,6 +57,9 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         private const val KEY_PASSWORD = "password"
         private const val KEY_UNATTENDED = "unattended"
         private const val KEY_MAC = "wol_mac"
+        private const val KEY_ACC_TOKEN = "acc_token"
+        private const val KEY_ACC_USER = "acc_user"
+        private const val APP_VERSION = "0.1.0"
         private const val DEFAULT_RELAY = "wss://rdesk-relay.riki-api.online/ws"
     }
 
@@ -73,10 +79,12 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
     private lateinit var relayStatusTv: TextView
     private lateinit var targetIdEt: EditText
     private lateinit var passwordEt: EditText
+    private lateinit var totpEt: EditText
     private lateinit var unattendedCb: CheckBox
     private lateinit var relayUrlEt: EditText
     private lateinit var wolMacEt: EditText
     private lateinit var homeStatusTv: TextView
+    private lateinit var accountBtn: Button
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var sessionTitleTv: TextView
@@ -134,6 +142,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
 
         initNativeClient()
         handleShareIntent(intent)
+        checkAppUpdate()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -212,6 +221,11 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             prefs.getString(KEY_PASSWORD, "") ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
+        totpEt = styledEdit(
+            "2FA Code (6 digits, if enabled)",
+            "",
+            InputType.TYPE_CLASS_NUMBER
+        )
         unattendedCb = CheckBox(this).apply {
             text = "Unattended Password"
             isChecked = prefs.getBoolean(KEY_UNATTENDED, true)
@@ -240,15 +254,26 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             setOnClickListener { onConnectClicked() }
         }
         val wolBtn = Button(this).apply {
-            text = "Wake (LAN)"
+            text = "Wake"
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#1E293B"))
             setPadding(px(12), px(14), px(12), px(14))
             setOnClickListener { sendWolFromPhone() }
         }
+        val accUser = prefs.getString(KEY_ACC_USER, null)
+        accountBtn = Button(this).apply {
+            text = if (accUser.isNullOrBlank()) "Account" else "@$accUser"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(px(12), px(14), px(12), px(14))
+            setOnClickListener { showAccountDialog() }
+        }
         btnRow.addView(connectBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         btnRow.addView(wolBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = px(8)
+            marginStart = px(6)
+        })
+        btnRow.addView(accountBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = px(6)
         })
 
         homeStatusTv = TextView(this).apply {
@@ -265,6 +290,8 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         layout.addView(targetIdEt)
         layout.addView(label("PASSWORD"))
         layout.addView(passwordEt)
+        layout.addView(label("2FA AUTHENTICATOR CODE (OPTIONAL)"))
+        layout.addView(totpEt)
         layout.addView(unattendedCb)
         layout.addView(label("RELAY SERVER"))
         layout.addView(relayUrlEt)
@@ -495,7 +522,9 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             homeStatusTv.text = "Please enter a valid DeskControl ID."
             return
         }
-        val pw = passwordEt.text.toString().trim()
+        val pwRaw = passwordEt.text.toString().trim()
+        val totp = totpEt.text.toString().trim()
+        val pwToSend = if (totp.isNotEmpty() && !pwRaw.contains("|")) "$pwRaw|$totp" else pwRaw
         val unattended = unattendedCb.isChecked
         val relay = relayUrlEt.text.toString().trim().ifEmpty { DEFAULT_RELAY }
         val mac = wolMacEt.text.toString().trim()
@@ -507,7 +536,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         }
         prefs.edit()
             .putString(KEY_TARGET, rawId)
-            .putString(KEY_PASSWORD, pw)
+            .putString(KEY_PASSWORD, pwRaw)
             .putBoolean(KEY_UNATTENDED, unattended)
             .putString(KEY_MAC, mac)
             .apply()
@@ -525,7 +554,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
         homeScroll.visibility = View.GONE
         viewerRoot.visibility = View.VISIBLE
 
-        DeskControlNative.nativeConnect(nativeHandle, targetId, unattended, pw, Build.MODEL)
+        DeskControlNative.nativeConnect(nativeHandle, targetId, unattended, pwToSend, Build.MODEL)
     }
 
     private fun disconnectSession(reason: String?) {
@@ -823,6 +852,7 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
                         overlayTv.text = "Waiting for video frame..."
                         if (nativeHandle != 0L) {
                             DeskControlNative.nativeRequestKeyframe(nativeHandle)
+                            syncConnectedDeviceToAccount(host, obj.optString("fingerprint", ""))
                             pendingSharedText?.let { txt ->
                                 DeskControlNative.nativeUnicodeText(nativeHandle, txt)
                                 pendingSharedText = null
@@ -948,5 +978,188 @@ class MainActivity : AppCompatActivity(), DeskControlListener, SurfaceHolder.Cal
             DeskControlNative.nativeDestroy(nativeHandle)
             nativeHandle = 0L
         }
+    }
+
+    // ---------------- Cloud Account, Address Book & Auto-Update ----------------
+
+    private fun relayHttpBase(): String {
+        val raw = relayUrlEt.text.toString().trim().ifEmpty { DEFAULT_RELAY }.trimEnd('/')
+        val noWs = raw.removeSuffix("/ws")
+        return when {
+            noWs.startsWith("wss://") -> "https://" + noWs.removePrefix("wss://")
+            noWs.startsWith("ws://") -> "http://" + noWs.removePrefix("ws://")
+            else -> noWs
+        }
+    }
+
+    private fun httpJson(method: String, urlStr: String, bearer: String?, bodyJson: String?): Pair<Int, JSONObject> {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 7000
+            readTimeout = 7000
+            if (!bearer.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $bearer")
+            if (bodyJson != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+        }
+        if (bodyJson != null) {
+            conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.readText() ?: "{}"
+        return code to (try { JSONObject(text) } catch (_: Throwable) { JSONObject() })
+    }
+
+    private fun showAccountDialog() {
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val token = prefs.getString(KEY_ACC_TOKEN, null)
+        val uname = prefs.getString(KEY_ACC_USER, null)
+        if (!token.isNullOrBlank() && !uname.isNullOrBlank()) {
+            fetchAndShowCloudDevices(token, uname)
+            return
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+        val userEt = EditText(this).apply { hint = "Username" }
+        val passEt = EditText(this).apply {
+            hint = "Password"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        box.addView(userEt)
+        box.addView(passEt)
+        AlertDialog.Builder(this)
+            .setTitle("Account Login / Register")
+            .setView(box)
+            .setPositiveButton("Login") { _, _ -> doAccountAuth("/api/login", userEt.text.toString(), passEt.text.toString()) }
+            .setNeutralButton("Register") { _, _ -> doAccountAuth("/api/register", userEt.text.toString(), passEt.text.toString()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun doAccountAuth(endpoint: String, username: String, password: String) {
+        Thread {
+            try {
+                val payload = JSONObject().put("username", username.trim()).put("password", password).toString()
+                val (code, obj) = httpJson("POST", relayHttpBase() + endpoint, null, payload)
+                mainHandler.post {
+                    if (code == 200) {
+                        val tok = obj.optString("token", "")
+                        val un = obj.optString("username", username.trim())
+                        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                            .putString(KEY_ACC_TOKEN, tok)
+                            .putString(KEY_ACC_USER, un)
+                            .apply()
+                        accountBtn.text = "@$un"
+                        Toast.makeText(this, "Signed in as $un", Toast.LENGTH_SHORT).show()
+                        fetchAndShowCloudDevices(tok, un)
+                    } else {
+                        Toast.makeText(this, obj.optString("error", "Auth failed"), Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                mainHandler.post { Toast.makeText(this, "Auth error: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
+    private fun fetchAndShowCloudDevices(token: String, username: String) {
+        Thread {
+            try {
+                val (code, obj) = httpJson("GET", relayHttpBase() + "/api/devices", token, null)
+                mainHandler.post {
+                    if (code != 200) {
+                        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_ACC_TOKEN).remove(KEY_ACC_USER).apply()
+                        accountBtn.text = "Account"
+                        Toast.makeText(this, "Session expired, please login again.", Toast.LENGTH_SHORT).show()
+                        return@post
+                    }
+                    val arr = obj.optJSONArray("devices")
+                    val labels = mutableListOf<String>()
+                    val ids = mutableListOf<String>()
+                    val macs = mutableListOf<String>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val d = arr.getJSONObject(i)
+                            val pid = d.optString("peer_id", "")
+                            val alias = d.optString("alias", "").ifBlank { pid }
+                            labels.add("$alias ($pid)")
+                            ids.add(pid)
+                            macs.add(d.optString("mac_address", ""))
+                        }
+                    }
+                    if (labels.isEmpty()) {
+                        AlertDialog.Builder(this)
+                            .setTitle("@$username · Address Book")
+                            .setMessage("No saved devices yet. Connect to a PC once to save it automatically.")
+                            .setNeutralButton("Logout") { _, _ ->
+                                getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_ACC_TOKEN).remove(KEY_ACC_USER).apply()
+                                accountBtn.text = "Account"
+                            }
+                            .setPositiveButton("OK", null)
+                            .show()
+                    } else {
+                        AlertDialog.Builder(this)
+                            .setTitle("@$username · Saved Devices")
+                            .setItems(labels.toTypedArray()) { _, idx ->
+                                targetIdEt.setText(ids[idx])
+                                if (macs[idx].isNotBlank()) wolMacEt.setText(macs[idx])
+                            }
+                            .setNeutralButton("Logout") { _, _ ->
+                                getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_ACC_TOKEN).remove(KEY_ACC_USER).apply()
+                                accountBtn.text = "Account"
+                            }
+                            .setNegativeButton("Close", null)
+                            .show()
+                    }
+                }
+            } catch (e: Throwable) {
+                mainHandler.post { Toast.makeText(this, "Sync failed: ${e.message}", Toast.LENGTH_SHORT).show() }
+            }
+        }.start()
+    }
+
+    private fun syncConnectedDeviceToAccount(hostName: String, fingerprint: String) {
+        val token = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_ACC_TOKEN, null) ?: return
+        val rawId = targetIdEt.text.toString().replace(Regex("\\D"), "")
+        if (rawId.length != 9) return
+        Thread {
+            try {
+                val payload = JSONObject()
+                    .put("peer_id", rawId)
+                    .put("alias", hostName)
+                    .put("mac_address", wolMacEt.text.toString().trim())
+                    .put("fingerprint", fingerprint)
+                    .toString()
+                httpJson("POST", relayHttpBase() + "/api/devices", token, payload)
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
+    private fun checkAppUpdate() {
+        Thread {
+            try {
+                val (code, obj) = httpJson("GET", relayHttpBase() + "/update.json", null, null)
+                if (code == 200) {
+                    val latest = obj.optString("android_version", obj.optString("version", APP_VERSION))
+                    val apkUrl = obj.optString("android_url", relayHttpBase() + "/downloads/DeskControl-release.apk")
+                    if (latest != APP_VERSION && latest.isNotBlank()) {
+                        mainHandler.post {
+                            AlertDialog.Builder(this)
+                                .setTitle("Update Available (v$latest)")
+                                .setMessage("A newer Android version is available.")
+                                .setPositiveButton("Download APK") { _, _ ->
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)))
+                                }
+                                .setNegativeButton("Later", null)
+                                .show()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }.start()
     }
 }

@@ -9,6 +9,8 @@
 /mobile/android/gradle
 /mobile/android/gradlew
 /mobile/android/gradlew.bat
+/mobile/android/*.jks
+/mobile/android/keystore.properties
 **/*.rs.bk
 *.pdb
 *.log

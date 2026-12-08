@@ -1,3 +1,5 @@
+pub mod auth;
+
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +13,7 @@ use rdesk_core::crypto::verify_registration;
 use rdesk_core::protocol::{
     decode_versioned, encode_versioned, DirectCandidates, PeerId, RelayErrorReason, RelayMessage,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -43,6 +45,7 @@ struct RelayRegistry {
 #[derive(Clone)]
 pub struct RelayServer {
     state: Arc<RwLock<RelayRegistry>>,
+    accounts: Arc<auth::AccountStore>,
     next_conn_id: Arc<AtomicU64>,
     next_session_id: Arc<AtomicU64>,
     udp_port: Option<u16>,
@@ -52,6 +55,7 @@ impl RelayServer {
     pub fn new(udp_port: Option<u16>) -> Self {
         Self {
             state: Arc::new(RwLock::new(RelayRegistry::default())),
+            accounts: Arc::new(auth::AccountStore::load_from_env()),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             next_session_id: Arc::new(AtomicU64::new(1)),
             udp_port,
@@ -89,6 +93,15 @@ impl RelayServer {
             stream.write_all(resp).await?;
             stream.shutdown().await?;
             return Ok(());
+        }
+
+        if !head_lower.contains("upgrade: websocket")
+            && (head.starts_with("GET /api/")
+                || head.starts_with("POST /api/")
+                || head.starts_with("DELETE /api/")
+                || head.starts_with("OPTIONS /api/"))
+        {
+            return self.handle_api_http(&mut stream).await;
         }
 
         if head.starts_with("GET ") && !head_lower.contains("upgrade: websocket") {
@@ -548,6 +561,149 @@ impl RelayServer {
             self.close_session(sid, "peer disconnected".into(), Some(peer_id))
                 .await;
         }
+    }
+
+    async fn handle_api_http(&self, stream: &mut TcpStream) -> Result<()> {
+        let mut raw = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let header_end;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+                .await
+                .unwrap_or(Ok(0))?;
+            if n == 0 {
+                return Ok(());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+            if raw.len() > 32_768 {
+                return Ok(());
+            }
+        }
+
+        let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let full_target = parts.next().unwrap_or("/");
+        let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
+
+        let mut content_len = 0usize;
+        let mut bearer_token = String::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "content-length" {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(65_536);
+                } else if kl == "authorization" {
+                    if let Some(t) = v.trim().strip_prefix("Bearer ").or_else(|| v.trim().strip_prefix("bearer ")) {
+                        bearer_token = t.trim().to_string();
+                    }
+                }
+            }
+        }
+
+        while raw.len() < header_end + content_len {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+                .await
+                .unwrap_or(Ok(0))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        let body = &raw[header_end..(header_end + content_len).min(raw.len())];
+
+        if method == "OPTIONS" {
+            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+
+        let (status, json_val) = match (method, path) {
+            ("POST", "/api/register") => {
+                #[derive(serde::Deserialize)]
+                struct Req {
+                    username: String,
+                    password: String,
+                }
+                match serde_json::from_slice::<Req>(body) {
+                    Ok(r) => match self.accounts.register(&r.username, &r.password).await {
+                        Ok((token, username)) => (
+                            200,
+                            serde_json::json!({ "token": token, "username": username, "devices": [] }),
+                        ),
+                        Err(e) => (400, serde_json::json!({ "error": e })),
+                    },
+                    Err(_) => (400, serde_json::json!({ "error": "invalid JSON" })),
+                }
+            }
+            ("POST", "/api/login") => {
+                #[derive(serde::Deserialize)]
+                struct Req {
+                    username: String,
+                    password: String,
+                }
+                match serde_json::from_slice::<Req>(body) {
+                    Ok(r) => match self.accounts.login(&r.username, &r.password).await {
+                        Ok((token, username, devices)) => (
+                            200,
+                            serde_json::json!({ "token": token, "username": username, "devices": devices }),
+                        ),
+                        Err(e) => (401, serde_json::json!({ "error": e })),
+                    },
+                    Err(_) => (400, serde_json::json!({ "error": "invalid JSON" })),
+                }
+            }
+            ("GET", "/api/devices") => match self.accounts.list_devices(&bearer_token).await {
+                Ok((username, devices)) => (
+                    200,
+                    serde_json::json!({ "username": username, "devices": devices }),
+                ),
+                Err(e) => (401, serde_json::json!({ "error": e })),
+            },
+            ("POST", "/api/devices") => {
+                match serde_json::from_slice::<auth::SavedDevice>(body) {
+                    Ok(dev) => match self.accounts.upsert_device(&bearer_token, dev).await {
+                        Ok(devices) => (200, serde_json::json!({ "devices": devices })),
+                        Err(e) => (400, serde_json::json!({ "error": e })),
+                    },
+                    Err(_) => (400, serde_json::json!({ "error": "invalid device JSON" })),
+                }
+            }
+            ("DELETE", "/api/devices") => {
+                let peer_id = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("peer_id="))
+                    .unwrap_or("");
+                match self.accounts.delete_device(&bearer_token, peer_id).await {
+                    Ok(devices) => (200, serde_json::json!({ "devices": devices })),
+                    Err(e) => (400, serde_json::json!({ "error": e })),
+                }
+            }
+            _ => (404, serde_json::json!({ "error": "not found" })),
+        };
+
+        let out = json_val.to_string();
+        let status_text = match status {
+            200 => "200 OK",
+            400 => "400 Bad Request",
+            401 => "401 Unauthorized",
+            _ => "404 Not Found",
+        };
+        let hdr = format!(
+            "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            out.len()
+        );
+        stream.write_all(hdr.as_bytes()).await?;
+        stream.write_all(out.as_bytes()).await?;
+        stream.shutdown().await?;
+        Ok(())
     }
 }
 

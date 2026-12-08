@@ -52,6 +52,9 @@
             <span>Unattended</span>
           </label>
         </div>
+        <div class="input-group">
+          <input id="remote-totp" type="tel" inputmode="numeric" maxlength="6" placeholder="2FA Code (6 digits, if enabled)" autocomplete="one-time-code" />
+        </div>
         <button id="connect-btn" type="submit" class="btn-primary">Connect</button>
       </form>
       <p id="connect-error" class="error-text hidden"></p>
@@ -77,6 +80,34 @@
       </form>
     </aside>
   </section>
+
+    <section class="card" id="account-card">
+      <div class="recent-header">
+        <span class="card-label">ACCOUNT &amp; CLOUD ADDRESS BOOK</span>
+        <span id="account-badge" class="device-chip">Guest</span>
+      </div>
+      <div id="account-logged-out">
+        <div class="pw-row" style="margin-bottom:8px;">
+          <input id="acc-user" type="text" placeholder="Username" autocomplete="username" />
+          <input id="acc-pass" type="password" placeholder="Password" autocomplete="current-password" />
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="acc-login-btn" type="button" class="btn-primary-sm" style="flex:1;">Login</button>
+          <button id="acc-reg-btn" type="button" class="btn-ghost-sm" style="flex:1;">Register</button>
+        </div>
+      </div>
+      <div id="account-logged-in" class="hidden">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+          <span id="acc-welcome" class="muted" style="font-size:13px;"></span>
+          <div style="display:flex;gap:6px;">
+            <button id="acc-sync-btn" type="button" class="btn-ghost-sm">Sync</button>
+            <button id="acc-logout-btn" type="button" class="btn-ghost-sm">Logout</button>
+          </div>
+        </div>
+        <div id="cloud-devices-list" class="recent-list"></div>
+      </div>
+      <p id="acc-status" class="muted" style="font-size:12px;margin:6px 0 0;"></p>
+    </section>
 
     <section class="card">
       <div class="recent-header">

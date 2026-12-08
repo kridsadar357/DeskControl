@@ -40,6 +40,7 @@ const myPeerIdEl = document.getElementById('my-peer-id');
 const connectForm = document.getElementById('connect-form');
 const remoteIdInput = document.getElementById('remote-id');
 const remotePwInput = document.getElementById('remote-pw');
+const remoteTotpInput = document.getElementById('remote-totp');
 const unattendedChk = document.getElementById('unattended-chk');
 const connectErrorEl = document.getElementById('connect-error');
 const recentListEl = document.getElementById('recent-list');
@@ -438,12 +439,14 @@ function handleSessionBytes(packet) {
       overlayStageEl.textContent = 'Authenticating...';
 
       const pw = remotePwInput.value.trim();
+      const totp = remoteTotpInput ? remoteTotpInput.value.trim() : '';
       sendSession({
         type: 'AuthRequest',
         mode: unattendedChk.checked ? 'Unattended' : 'Attended',
         password: pw.length ? pw : null,
         clientName: STORAGE_UNATTENDED_NOTE,
         requestedPermissions: { allowInput: true, allowClipboard: true, allowFileTransfer: true, allowAudio: true },
+        totpCode: totp.length ? totp : null,
       });
     } catch (e) {
       teardownSession(`Handshake failed: ${e.message}`);
@@ -477,6 +480,7 @@ function handleSessionMessage(msg) {
       overlayStageEl.textContent = 'Waiting for first video frame...';
       saveRecent(session.targetId, msg.hostName, session.peer?.fingerprint);
       savePeerCreds(session.targetId, remotePwInput.value.trim(), unattendedChk.checked);
+      saveDeviceToCloud(session.targetId, msg.hostName || '', session.peer?.fingerprint || '');
       maybeShowGestureHint();
       populateMonitors();
       initVideoDecoder();
@@ -1411,4 +1415,181 @@ function haptic(ms = 12) {
 }
 
 renderRecent();
+initAccountUi();
 connectRelay();
+
+// ---------------- Account Login & Cloud Address Book Sync ----------------
+const ACC_STORAGE_KEY = 'deskcontrol_pwa_account_v1';
+const accBadge = document.getElementById('account-badge');
+const accLoggedOutEl = document.getElementById('account-logged-out');
+const accLoggedInEl = document.getElementById('account-logged-in');
+const accUserEl = document.getElementById('acc-user');
+const accPassEl = document.getElementById('acc-pass');
+const accWelcomeEl = document.getElementById('acc-welcome');
+const accStatusEl = document.getElementById('acc-status');
+const cloudDevicesList = document.getElementById('cloud-devices-list');
+
+let cloudAccount = null;
+
+function loadAccount() {
+  try {
+    cloudAccount = JSON.parse(localStorage.getItem(ACC_STORAGE_KEY) || 'null');
+  } catch { cloudAccount = null; }
+}
+
+function saveAccount(acc) {
+  cloudAccount = acc;
+  if (acc) localStorage.setItem(ACC_STORAGE_KEY, JSON.stringify(acc));
+  else localStorage.removeItem(ACC_STORAGE_KEY);
+}
+
+function renderAccountUi() {
+  if (cloudAccount && cloudAccount.token) {
+    accBadge.textContent = cloudAccount.username;
+    accLoggedOutEl.classList.add('hidden');
+    accLoggedInEl.classList.remove('hidden');
+    accWelcomeEl.textContent = `Signed in as ${cloudAccount.username}`;
+    renderCloudDevices(cloudAccount.devices || []);
+  } else {
+    accBadge.textContent = 'Guest';
+    accLoggedOutEl.classList.remove('hidden');
+    accLoggedInEl.classList.add('hidden');
+  }
+}
+
+function renderCloudDevices(devices) {
+  cloudDevicesList.innerHTML = '';
+  if (!devices.length) {
+    cloudDevicesList.innerHTML = '<p class="muted">No synced devices yet. Connect to a PC to save it.</p>';
+    return;
+  }
+  for (const d of devices) {
+    const pid = parseInt(d.peer_id, 10);
+    const row = document.createElement('div');
+    row.className = 'recent-item';
+    row.innerHTML = `
+      <div class="recent-meta">
+        <div class="recent-name"><strong>${escapeHtml(d.alias || formatPeerId(pid))}</strong></div>
+        <div class="recent-id">${formatPeerId(pid)}</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn-primary-sm connect-cloud">Connect</button>
+        <button type="button" class="btn-ghost-sm del-cloud">✕</button>
+      </div>
+    `;
+    row.querySelector('.connect-cloud').onclick = () => {
+      remoteIdInput.value = formatPeerId(pid);
+      const saved = loadSavedCreds()[String(pid)];
+      if (saved) {
+        remotePwInput.value = saved.password || '';
+        unattendedChk.checked = !!saved.unattended;
+      }
+      startConnect(pid);
+    };
+    row.querySelector('.del-cloud').onclick = async () => {
+      if (!cloudAccount?.token) return;
+      try {
+        const res = await fetch(`/api/devices?peer_id=${encodeURIComponent(d.peer_id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${cloudAccount.token}` },
+        });
+        const data = await res.json();
+        if (res.ok && data.devices) {
+          cloudAccount.devices = data.devices;
+          saveAccount(cloudAccount);
+          renderCloudDevices(cloudAccount.devices);
+        }
+      } catch (_) {}
+    };
+    cloudDevicesList.appendChild(row);
+  }
+}
+
+async function authAccount(endpoint) {
+  const username = accUserEl.value.trim();
+  const password = accPassEl.value;
+  if (!username || !password) {
+    accStatusEl.textContent = 'Enter username and password.';
+    return;
+  }
+  accStatusEl.textContent = 'Signing in...';
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      accStatusEl.textContent = data.error || 'Authentication failed';
+      return;
+    }
+    saveAccount({ token: data.token, username: data.username, devices: data.devices || [] });
+    accPassEl.value = '';
+    accStatusEl.textContent = `Welcome, ${data.username}!`;
+    renderAccountUi();
+  } catch (e) {
+    accStatusEl.textContent = `Network error: ${e.message}`;
+  }
+}
+
+async function syncCloudDevices() {
+  if (!cloudAccount?.token) return;
+  accStatusEl.textContent = 'Syncing...';
+  try {
+    const res = await fetch('/api/devices', {
+      headers: { Authorization: `Bearer ${cloudAccount.token}` },
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (res.status === 401) { saveAccount(null); renderAccountUi(); }
+      accStatusEl.textContent = data.error || 'Sync failed';
+      return;
+    }
+    cloudAccount.devices = data.devices || [];
+    saveAccount(cloudAccount);
+    renderCloudDevices(cloudAccount.devices);
+    accStatusEl.textContent = `Synced ${cloudAccount.devices.length} devices.`;
+  } catch (e) {
+    accStatusEl.textContent = `Sync error: ${e.message}`;
+  }
+}
+
+async function saveDeviceToCloud(peerId, alias, fingerprint) {
+  if (!cloudAccount?.token) return;
+  try {
+    const res = await fetch('/api/devices', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cloudAccount.token}`,
+      },
+      body: JSON.stringify({
+        peer_id: String(peerId),
+        alias: alias || '',
+        mac_address: '',
+        fingerprint: fingerprint || '',
+      }),
+    });
+    const data = await res.json();
+    if (res.ok && data.devices) {
+      cloudAccount.devices = data.devices;
+      saveAccount(cloudAccount);
+      renderCloudDevices(cloudAccount.devices);
+    }
+  } catch (_) {}
+}
+
+function initAccountUi() {
+  loadAccount();
+  renderAccountUi();
+  if (cloudAccount?.token) syncCloudDevices();
+  document.getElementById('acc-login-btn').onclick = () => authAccount('/api/login');
+  document.getElementById('acc-reg-btn').onclick = () => authAccount('/api/register');
+  document.getElementById('acc-sync-btn').onclick = () => syncCloudDevices();
+  document.getElementById('acc-logout-btn').onclick = () => {
+    saveAccount(null);
+    accStatusEl.textContent = 'Logged out.';
+    renderAccountUi();
+  };
+}

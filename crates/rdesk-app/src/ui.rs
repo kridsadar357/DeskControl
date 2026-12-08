@@ -469,10 +469,19 @@ pub struct RdeskApp {
     settings_require_consent_unattended: bool,
     settings_trusted_id_input: String,
     settings_new_password: String,
+    settings_totp_verify: String,
     settings_check_updates: bool,
     settings_update_url: String,
     settings_webhook_url: String,
     settings_status: Option<String>,
+    account_user_input: String,
+    account_pass_input: String,
+    account_tx: mpsc::UnboundedSender<
+        Result<(Option<String>, Option<String>, Vec<serde_json::Value>, String), String>,
+    >,
+    account_rx: mpsc::UnboundedReceiver<
+        Result<(Option<String>, Option<String>, Vec<serde_json::Value>, String), String>,
+    >,
 
     // Update checker state
     update_tx: mpsc::UnboundedSender<(bool, UpdateCheckResult)>,
@@ -536,6 +545,7 @@ impl RdeskApp {
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (self_update_tx, self_update_rx) = mpsc::unbounded_channel();
         let (service_ipc_tx, service_ipc_rx) = mpsc::unbounded_channel();
+        let (account_tx, account_rx) = mpsc::unbounded_channel();
         if config.check_updates {
             let url = config.update_manifest_url.clone();
             let tx = update_tx.clone();
@@ -547,6 +557,7 @@ impl RdeskApp {
             });
         }
 
+        let account_user_input = config.account_username.clone().unwrap_or_default();
         Self {
             rt,
             egui_ctx: ctx,
@@ -588,7 +599,12 @@ impl RdeskApp {
             show_settings: false,
             settings_tab: SettingsTab::Network,
             settings_new_password: String::new(),
+            settings_totp_verify: String::new(),
             settings_status: None,
+            account_user_input,
+            account_pass_input: String::new(),
+            account_tx,
+            account_rx,
             update_tx,
             update_rx,
             update_available: None,
@@ -774,6 +790,53 @@ impl RdeskApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.account_rx.try_recv() {
+            match res {
+                Ok((tok, uname, devices, msg)) => {
+                    if let Some(t) = tok {
+                        self.config.account_token = Some(t);
+                    }
+                    if let Some(u) = uname {
+                        self.config.account_username = Some(u);
+                    }
+                    for d in devices {
+                        if let Some(pid_str) = d.get("peer_id").and_then(|v| v.as_str()) {
+                            if let Ok(pid) = pid_str.parse::<PeerId>() {
+                                let alias = d.get("alias").and_then(|v| v.as_str()).map(String::from);
+                                let fp = d.get("fingerprint").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+                                let mac = d.get("mac_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+                                if let Some(existing) = self.config.recent_peers.iter_mut().find(|p| p.peer_id == pid) {
+                                    if let Some(a) = alias.filter(|s| !s.trim().is_empty()) {
+                                        existing.alias = a;
+                                    }
+                                    if fp.is_some() {
+                                        existing.fingerprint = fp;
+                                    }
+                                    if mac.is_some() {
+                                        existing.mac_address = mac;
+                                    }
+                                } else {
+                                    self.config.recent_peers.push(rdesk_core::config::RecentPeer {
+                                        peer_id: pid,
+                                        alias: alias.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| pid.to_string()),
+                                        fingerprint: fp,
+                                        last_connected: None,
+                                        favorite: false,
+                                        mac_address: mac,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let _ = save_config(&self.data_dir, &self.config);
+                    self.settings_status = Some(msg);
+                }
+                Err(e) => {
+                    self.settings_status = Some(e);
+                }
+            }
+        }
+
         while let Ok(res) = self.self_update_rx.try_recv() {
             self.self_updating = false;
             match res {
@@ -1568,6 +1631,110 @@ impl RdeskApp {
                                         .desired_width(90.0),
                                 );
                             });
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("ACCOUNT & CENTRAL ADDRESS BOOK SYNC")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(6.0);
+                            if let (Some(tok), Some(uname)) = (
+                                self.config.account_token.clone(),
+                                self.config.account_username.clone(),
+                            ) {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Signed in as: {uname}"));
+                                    if ui.button("Sync Address Book").clicked() {
+                                        let base = crate::audit::relay_ws_to_http_base(&self.settings_relay_url);
+                                        let peers_snap = self.config.recent_peers.clone();
+                                        let my_id = self.identity.peer_id.compact();
+                                        let my_name = self.config.device_name.clone();
+                                        let my_fp = self.identity.fingerprint();
+                                        let tx = self.account_tx.clone();
+                                        let ctx_c = ctx.clone();
+                                        self.rt.spawn(async move {
+                                            // Upload this device + local recent peers, then fetch merged list
+                                            let _ = crate::audit::http_json_call(
+                                                "POST",
+                                                &format!("{base}/api/devices"),
+                                                Some(&tok),
+                                                Some(&serde_json::json!({
+                                                    "peer_id": my_id,
+                                                    "alias": my_name,
+                                                    "mac_address": "",
+                                                    "fingerprint": my_fp
+                                                }).to_string()),
+                                            ).await;
+                                            for p in peers_snap {
+                                                let _ = crate::audit::http_json_call(
+                                                    "POST",
+                                                    &format!("{base}/api/devices"),
+                                                    Some(&tok),
+                                                    Some(&serde_json::json!({
+                                                        "peer_id": p.peer_id.compact(),
+                                                        "alias": p.alias,
+                                                        "mac_address": p.mac_address.unwrap_or_default(),
+                                                        "fingerprint": p.fingerprint.unwrap_or_default()
+                                                    }).to_string()),
+                                                ).await;
+                                            }
+                                            match crate::audit::http_json_call("GET", &format!("{base}/api/devices"), Some(&tok), None).await {
+                                                Ok((200, val)) => {
+                                                    let devs = val.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                                    let n = devs.len();
+                                                    let _ = tx.send(Ok((None, None, devs, format!("Synced {n} devices from account."))));
+                                                }
+                                                Ok((_, val)) => {
+                                                    let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("Sync failed").to_string();
+                                                    let _ = tx.send(Err(err));
+                                                }
+                                                Err(e) => { let _ = tx.send(Err(format!("Sync error: {e}"))); }
+                                            }
+                                            ctx_c.request_repaint();
+                                        });
+                                    }
+                                    if ui.button("Logout").clicked() {
+                                        self.config.account_token = None;
+                                        self.config.account_username = None;
+                                        let _ = save_config(&self.data_dir, &self.config);
+                                        self.settings_status = Some("Logged out.".into());
+                                    }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut self.account_user_input).hint_text("Username"));
+                                    ui.add_sized([150.0, 28.0], egui::TextEdit::singleline(&mut self.account_pass_input).password(true).hint_text("Password"));
+                                    for (lbl, ep) in [("Login", "/api/login"), ("Register", "/api/register")] {
+                                        if ui.button(lbl).clicked() {
+                                            let base = crate::audit::relay_ws_to_http_base(&self.settings_relay_url);
+                                            let u = self.account_user_input.trim().to_string();
+                                            let p = self.account_pass_input.clone();
+                                            let tx = self.account_tx.clone();
+                                            let ctx_c = ctx.clone();
+                                            self.rt.spawn(async move {
+                                                let body = serde_json::json!({ "username": u, "password": p }).to_string();
+                                                match crate::audit::http_json_call("POST", &format!("{base}{ep}"), None, Some(&body)).await {
+                                                    Ok((200, val)) => {
+                                                        let tok = val.get("token").and_then(|v| v.as_str()).map(String::from);
+                                                        let uname = val.get("username").and_then(|v| v.as_str()).map(String::from);
+                                                        let devs = val.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                                        let _ = tx.send(Ok((tok, uname, devs, format!("{lbl} succeeded!"))));
+                                                    }
+                                                    Ok((_, val)) => {
+                                                        let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("Auth failed").to_string();
+                                                        let _ = tx.send(Err(err));
+                                                    }
+                                                    Err(e) => { let _ = tx.send(Err(format!("Auth error: {e}"))); }
+                                                }
+                                                ctx_c.request_repaint();
+                                            });
+                                        }
+                                    }
+                                });
+                            }
                         }
 
                         SettingsTab::Security => {
@@ -1636,6 +1803,61 @@ impl RdeskApp {
                                     .password(true)
                                     .hint_text("Leave blank to keep existing password"),
                             );
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("2FA AUTHENTICATOR (TOTP FOR UNATTENDED)")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            ui.add_space(4.0);
+                            if self.config.totp_enabled {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("2FA Enabled (Google/Microsoft Authenticator)")
+                                            .color(egui::Color32::from_rgb(74, 222, 128)),
+                                    );
+                                    if ui.button("Disable 2FA").clicked() {
+                                        self.config.totp_enabled = false;
+                                        self.config.totp_secret = None;
+                                        let _ = save_config(&self.data_dir, &self.config);
+                                        self.net.update_config(self.config.clone());
+                                        self.settings_status = Some("2FA disabled.".into());
+                                    }
+                                });
+                            } else if let Some(sec) = self.config.totp_secret.clone() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Secret: {sec}"));
+                                    if ui.button("Copy").clicked() {
+                                        ui.ctx().copy_text(sec.clone());
+                                        self.settings_status = Some("Copied 2FA secret.".into());
+                                    }
+                                    if ui.button("Open QR").clicked() {
+                                        let uri = rdesk_core::crypto::totp_otpauth_uri(&self.config.device_name, &sec);
+                                        let encoded: String = url::form_urlencoded::byte_serialize(uri.as_bytes()).collect();
+                                        let _ = webbrowser::open(&format!("https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={encoded}"));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([140.0, 26.0], egui::TextEdit::singleline(&mut self.settings_totp_verify).hint_text("6-digit code"));
+                                    if ui.button("Verify & Enable 2FA").clicked() {
+                                        if rdesk_core::crypto::verify_totp(&sec, &self.settings_totp_verify) {
+                                            self.config.totp_enabled = true;
+                                            self.settings_totp_verify.clear();
+                                            let _ = save_config(&self.data_dir, &self.config);
+                                            self.net.update_config(self.config.clone());
+                                            self.settings_status = Some("2FA enabled!".into());
+                                        } else {
+                                            self.settings_status = Some("Invalid 6-digit TOTP code.".into());
+                                        }
+                                    }
+                                });
+                            } else if ui.button("Setup 2FA (Generate Secret)").clicked() {
+                                self.config.totp_secret = Some(rdesk_core::crypto::generate_totp_secret());
+                                self.settings_status = Some("Scan QR or add secret in Authenticator, then verify.".into());
+                            }
                             ui.add_space(10.0);
                             ui.label("Security Alert Webhook URL (Discord / Telegram / Slack)");
                             ui.add_sized(

@@ -20,9 +20,25 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ks = rootProject.file("deskcontrol-release.jks")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = System.getenv("RDESK_KS_PASS") ?: "deskcontrol2026"
+                keyAlias = "deskcontrol"
+                keyPassword = System.getenv("RDESK_KS_PASS") ?: "deskcontrol2026"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            val ks = rootProject.file("deskcontrol-release.jks")
+            if (ks.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

@@ -427,6 +427,7 @@ pub enum SessionMessage {
         password: Option<String>,
         client_name: String,
         requested_permissions: SessionPermissions,
+        totp_code: Option<String>,
     },
     AuthStatusUpdate {
         status: AuthStatus,

@@ -168,6 +168,7 @@ export function encodeVersioned(kind, msg) {
         w.optStr(msg.password ?? null);
         w.str(msg.clientName || 'Mobile PWA');
         writePermissions(w, msg.requestedPermissions || {});
+        w.optStr(msg.totpCode ?? null);
         break;
       case 'Ping':
         w.u32(2);

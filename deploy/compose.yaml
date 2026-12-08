@@ -8,9 +8,11 @@ services:
       - "127.0.0.1:7480:7480"
     environment:
       - RDESK_RELAY_BIND=0.0.0.0:7480
+      - RDESK_DATA_DIR=/app/data
       - RUST_LOG=info
     volumes:
       - ../target/package:/app/downloads:ro
+      - rdesk_relay_data:/app/data
     mem_limit: 128m
     restart: unless-stopped
     logging:
@@ -24,3 +26,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+volumes:
+  rdesk_relay_data:
