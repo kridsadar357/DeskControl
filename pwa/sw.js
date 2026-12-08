@@ -1,4 +1,4 @@
-const CACHE_NAME = 'deskcontrol-pwa-v15';
+const CACHE_NAME = 'deskcontrol-pwa-v16';
 const ASSETS = [
   '/',
   '/styles.css',
@@ -8,7 +8,7 @@ const ASSETS = [
   '/manifest.webmanifest',
   '/icon-192.png',
   '/icon-512.png',
-  '/beach-bg.svg',
+  '/beach-bg.jpg',
 ];
 
 self.addEventListener('install', (event) => {
