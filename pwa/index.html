@@ -72,8 +72,16 @@
       </div>
       <div class="tb-right">
         <select id="monitor-select" class="tb-select hidden"></select>
+        <select id="quality-select" class="tb-select" title="Stream Quality">
+          <option value="Auto" selected>Q: Auto</option>
+          <option value="High">Q: High</option>
+          <option value="Balanced">Q: Balanced</option>
+          <option value="LowBandwidth">Q: Low</option>
+        </select>
+        <button id="zoom-reset-btn" type="button" class="tb-btn hidden">1x</button>
         <button id="mode-btn" type="button" class="tb-btn">Touchpad</button>
         <button id="kbd-btn" type="button" class="tb-btn">Keyboard</button>
+        <button id="files-btn" type="button" class="tb-btn">Files</button>
         <button id="chat-btn" type="button" class="tb-btn">Chat</button>
         <button id="disconnect-btn" type="button" class="tb-btn danger">Disconnect</button>
       </div>
@@ -117,6 +125,28 @@
         <input id="chat-input" type="text" placeholder="Type a message..." />
         <button type="submit" class="btn-primary-sm">Send</button>
       </form>
+    </aside>
+
+    <!-- File Transfer Drawer -->
+    <aside id="files-drawer" class="files-drawer hidden">
+      <div class="chat-head">
+        <strong>Remote Files</strong>
+        <div class="files-actions">
+          <label class="btn-primary-sm upload-lbl">
+            Upload
+            <input id="file-upload-input" type="file" class="hidden" />
+          </label>
+          <button id="close-files-btn" type="button" class="btn-ghost-sm">Close</button>
+        </div>
+      </div>
+      <div class="files-nav">
+        <button id="files-drives-btn" type="button" class="btn-ghost-sm">Drives</button>
+        <button id="files-up-btn" type="button" class="btn-ghost-sm">Up</button>
+        <button id="files-refresh-btn" type="button" class="btn-ghost-sm">Refresh</button>
+        <span id="files-path" class="files-path">/</span>
+      </div>
+      <div id="files-list" class="files-list"></div>
+      <div id="files-status" class="files-status muted">Tap a folder to open, or Download a file.</div>
     </aside>
   </section>
 

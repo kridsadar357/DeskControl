@@ -342,3 +342,59 @@ input:focus { border-color: var(--blue); }
 .bubble-meta { font-size: 10px; opacity: 0.75; margin-bottom: 2px; }
 .chat-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); }
 .chat-form input { flex: 1; padding: 8px; font-size: 14px; }
+
+.files-drawer {
+  position: fixed;
+  inset: calc(52px + env(safe-area-inset-top)) 10px calc(56px + env(safe-area-inset-bottom));
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  z-index: 32;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.6);
+}
+.files-actions { display: flex; gap: 6px; align-items: center; }
+.upload-lbl { cursor: pointer; font-size: 12px; display: inline-block; }
+.files-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.files-path { font-family: monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+.files-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.file-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #0d1117;
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+.file-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.file-badge {
+  font-family: monospace;
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #1e293b;
+  color: #93c5fd;
+  flex-shrink: 0;
+}
+.file-badge.dir { color: #fbbf24; }
+.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-status { padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; }
+

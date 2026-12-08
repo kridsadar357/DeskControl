@@ -217,6 +217,10 @@ export function encodeVersioned(kind, msg) {
         w.str(msg.chat.text);
         w.u64(msg.chat.timestampMs);
         break;
+      case 'File':
+        w.u32(19);
+        encodeFileMessage(w, msg.file);
+        break;
       default:
         throw new Error(`Unsupported SessionMessage encode: ${msg.type}`);
     }
@@ -373,6 +377,8 @@ export function decodeVersioned(kind, bytes) {
         if (cTag === 0) return { type: 'Clipboard', payload: { type: 'Text', seq: r.u64(), text: r.str() } };
         return { type: 'Clipboard', payload: { type: 'ImagePng' } };
       }
+      case 19: // File
+        return { type: 'File', file: decodeFileMessage(r) };
       case 20: // Chat
         return { type: 'Chat', chat: { id: r.u64(), senderName: r.str(), text: r.str(), timestampMs: r.u64() } };
       default:
@@ -380,4 +386,102 @@ export function decodeVersioned(kind, bytes) {
     }
   }
   throw new Error(`Unknown kind ${kind}`);
+}
+
+function encodeFileMessage(w, f) {
+  switch (f.type) {
+    case 'ListDirRequest':
+      w.u32(0);
+      w.u64(f.reqId);
+      w.optStr(f.path ?? null);
+      break;
+    case 'Offer':
+      w.u32(4);
+      w.u64(f.transferId);
+      w.u32(f.direction === 'HostToViewer' ? 1 : 0);
+      w.str(f.targetPath);
+      w.str(f.fileName);
+      w.u64(f.totalSize);
+      w.fixedBytes(f.sha256);
+      w.u64(f.startOffset || 0);
+      break;
+    case 'DownloadRequest':
+      w.u32(5);
+      w.u64(f.transferId);
+      w.str(f.remotePath);
+      w.str(f.localTargetPath);
+      break;
+    case 'Chunk':
+      w.u32(6);
+      w.u64(f.transferId);
+      w.u64(f.offset);
+      w.bytes(f.data);
+      break;
+    case 'ChunkAck':
+      w.u32(7);
+      w.u64(f.transferId);
+      w.u64(f.ackedOffset);
+      break;
+    case 'Complete':
+      w.u32(8);
+      w.u64(f.transferId);
+      w.fixedBytes(f.sha256);
+      break;
+    case 'Cancel':
+      w.u32(9);
+      w.u64(f.transferId);
+      w.str(f.reason || 'cancelled');
+      break;
+    default:
+      throw new Error(`Unsupported FileMessage encode: ${f.type}`);
+  }
+}
+
+function decodeFileMessage(r) {
+  const tag = r.u32();
+  switch (tag) {
+    case 1: { // ListDirResponse
+      const reqId = r.u64();
+      const currentPath = r.str();
+      const len = r.u64();
+      const entries = [];
+      for (let i = 0; i < len; i++) {
+        entries.push({
+          name: r.str(),
+          fullPath: r.str(),
+          isDir: r.bool(),
+          size: r.u64(),
+          modifiedUnixSecs: r.i64(),
+        });
+      }
+      const error = r.optStr();
+      return { type: 'ListDirResponse', reqId, currentPath, entries, error };
+    }
+    case 4: // Offer
+      return {
+        type: 'Offer',
+        transferId: r.u64(),
+        direction: r.u32() === 1 ? 'HostToViewer' : 'ViewerToHost',
+        targetPath: r.str(),
+        fileName: r.str(),
+        totalSize: r.u64(),
+        sha256: new Uint8Array(r.fixedBytes(32)),
+        startOffset: r.u64(),
+      };
+    case 6: // Chunk
+      return {
+        type: 'Chunk',
+        transferId: r.u64(),
+        offset: r.u64(),
+        data: new Uint8Array(r.bytes()),
+      };
+    case 7: // ChunkAck
+      return { type: 'ChunkAck', transferId: r.u64(), ackedOffset: r.u64() };
+    case 8: // Complete
+      return { type: 'Complete', transferId: r.u64(), sha256: new Uint8Array(r.fixedBytes(32)) };
+    case 9: // Cancel
+      return { type: 'Cancel', transferId: r.u64(), reason: r.str() };
+    default:
+      return { type: 'Other', tag };
+  }
 }

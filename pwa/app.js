@@ -1,7 +1,7 @@
 import {
   generateIdentity,
-  peerFingerprint,
   signRegistration,
+  sha256,
   NoiseXXInitiator,
 } from './crypto.js';
 import { encodeVersioned, decodeVersioned } from './protocol.js';
@@ -32,10 +32,22 @@ const sessionTitleEl = document.getElementById('session-title');
 const sessionStatsEl = document.getElementById('session-stats');
 const sessionSasEl = document.getElementById('session-sas');
 const monitorSelect = document.getElementById('monitor-select');
+const qualitySelect = document.getElementById('quality-select');
+const zoomResetBtn = document.getElementById('zoom-reset-btn');
 const modeBtn = document.getElementById('mode-btn');
 const kbdBtn = document.getElementById('kbd-btn');
+const filesBtn = document.getElementById('files-btn');
 const chatBtn = document.getElementById('chat-btn');
 const disconnectBtn = document.getElementById('disconnect-btn');
+const filesDrawer = document.getElementById('files-drawer');
+const closeFilesBtn = document.getElementById('close-files-btn');
+const filesDrivesBtn = document.getElementById('files-drives-btn');
+const filesUpBtn = document.getElementById('files-up-btn');
+const filesRefreshBtn = document.getElementById('files-refresh-btn');
+const filesPathEl = document.getElementById('files-path');
+const filesListEl = document.getElementById('files-list');
+const filesStatusEl = document.getElementById('files-status');
+const fileUploadInput = document.getElementById('file-upload-input');
 const canvas = document.getElementById('remote-canvas');
 const ctx2d = canvas.getContext('2d');
 const overlayEl = document.getElementById('connecting-overlay');
@@ -239,6 +251,9 @@ function startConnect(targetId) {
     cursorX: 0.5,
     cursorY: 0.5,
     touchpadMode: true,
+    viewScale: 1,
+    viewPanX: 0,
+    viewPanY: 0,
     decoder: null,
     sps: null,
     pps: null,
@@ -247,6 +262,11 @@ function startConnect(targetId) {
     fpsWindowStart: performance.now(),
     nextChatId: 1,
     unreadChat: 0,
+    remoteDir: '',
+    remoteEntries: [],
+    nextListReqId: 1,
+    nextTransferId: 100,
+    downloads: new Map(),
     sessionPingTimer: null,
   };
 
@@ -283,9 +303,12 @@ function teardownSession(errorMsg) {
     }
   }
   session = null;
+  canvas.style.transform = '';
+  zoomResetBtn.classList.add('hidden');
   viewerView.classList.add('hidden');
   homeView.classList.remove('hidden');
   chatDrawer.classList.add('hidden');
+  filesDrawer.classList.add('hidden');
   if (errorMsg) showConnectError(errorMsg);
 }
 
@@ -387,6 +410,8 @@ function handleSessionMessage(msg) {
       session.unreadChat++;
       chatBtn.textContent = `Chat (${session.unreadChat})`;
     }
+  } else if (msg.type === 'File') {
+    handleFileMessage(msg.file);
   } else if (msg.type === 'Disconnect') {
     teardownSession(msg.reason || 'Disconnected by host');
   }
@@ -523,11 +548,27 @@ function handleVideoFrame(pkt) {
   }
 }
 
-// ---------------- Mobile Touchpad & Direct Touch ----------------
+// ---------------- Mobile Touchpad, Direct Touch & Pinch-to-Zoom ----------------
 let activeTouches = new Map();
 let touchMoved = false;
 let touchStartTime = 0;
-let lastTwoFingerY = null;
+let lastTwoFingerCenter = null;
+let lastPinchDist = null;
+
+function applyCanvasTransform() {
+  if (!session) return;
+  if (session.viewScale <= 1.01) {
+    session.viewScale = 1;
+    session.viewPanX = 0;
+    session.viewPanY = 0;
+    canvas.style.transform = '';
+    zoomResetBtn.classList.add('hidden');
+  } else {
+    canvas.style.transform = `translate(${session.viewPanX}px, ${session.viewPanY}px) scale(${session.viewScale})`;
+    zoomResetBtn.textContent = `${session.viewScale.toFixed(1)}x`;
+    zoomResetBtn.classList.remove('hidden');
+  }
+}
 
 canvas.addEventListener('touchstart', (e) => {
   if (!session || !session.connected || !session.permissions.allowInput) return;
@@ -539,7 +580,8 @@ canvas.addEventListener('touchstart', (e) => {
   }
   if (activeTouches.size === 2) {
     const pts = Array.from(activeTouches.values());
-    lastTwoFingerY = (pts[0].y + pts[1].y) / 2;
+    lastTwoFingerCenter = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+    lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
   }
 }, { passive: false });
 
@@ -570,15 +612,29 @@ canvas.addEventListener('touchmove', (e) => {
   } else if (activeTouches.size === 2) {
     for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
     const pts = Array.from(activeTouches.values());
-    const avgY = (pts[0].y + pts[1].y) / 2;
-    if (lastTwoFingerY != null) {
-      const dy = avgY - lastTwoFingerY;
-      if (Math.abs(dy) > 4) {
+    const center = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+
+    if (lastPinchDist != null && Math.abs(dist - lastPinchDist) > 4) {
+      touchMoved = true;
+      session.viewScale = Math.min(4.0, Math.max(1.0, session.viewScale * (dist / Math.max(1, lastPinchDist))));
+      lastPinchDist = dist;
+    }
+    if (lastTwoFingerCenter != null) {
+      const dx = center.x - lastTwoFingerCenter.x;
+      const dy = center.y - lastTwoFingerCenter.y;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
         touchMoved = true;
-        sendSession({ type: 'Input', event: { type: 'MouseWheel', deltaX: 0, deltaY: Math.round(dy * 2) } });
-        lastTwoFingerY = avgY;
+        if (session.viewScale > 1.05) {
+          session.viewPanX += dx;
+          session.viewPanY += dy;
+        } else {
+          sendSession({ type: 'Input', event: { type: 'MouseWheel', deltaX: 0, deltaY: Math.round(dy * 2) } });
+        }
+        lastTwoFingerCenter = center;
       }
     }
+    applyCanvasTransform();
   }
 }, { passive: false });
 
@@ -601,7 +657,10 @@ canvas.addEventListener('touchend', (e) => {
     }
   }
   for (const t of e.changedTouches) activeTouches.delete(t.identifier);
-  if (activeTouches.size < 2) lastTwoFingerY = null;
+  if (activeTouches.size < 2) {
+    lastTwoFingerCenter = null;
+    lastPinchDist = null;
+  }
 }, { passive: false });
 
 // Also support desktop browser mouse testing
@@ -660,6 +719,161 @@ monitorSelect.onchange = () => {
   if (!session) return;
   session.activeMonitor = Number(monitorSelect.value);
   sendSession({ type: 'SelectMonitor', monitorIndex: session.activeMonitor });
+};
+
+qualitySelect.onchange = () => {
+  if (!session || !session.connected) return;
+  const preset = qualitySelect.value;
+  const map = { Auto: [0, 0], High: [12000, 60], Balanced: [4500, 30], LowBandwidth: [1200, 15] };
+  const [kbps, fps] = map[preset] || [0, 0];
+  sendSession({
+    type: 'QualityFeedback',
+    rttMs: session.lastRtt || 0,
+    decodeFps: 0,
+    targetBitrateKbps: kbps,
+    targetFps: fps,
+  });
+  sendSession({ type: 'RequestKeyframe' });
+};
+
+zoomResetBtn.onclick = () => {
+  if (!session) return;
+  session.viewScale = 1;
+  applyCanvasTransform();
+};
+
+// ---------------- Remote File Manager ----------------
+function requestRemoteDir(path) {
+  if (!session || !session.connected) return;
+  sendSession({ type: 'File', file: { type: 'ListDirRequest', reqId: session.nextListReqId++, path } });
+}
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function handleFileMessage(f) {
+  if (!session) return;
+  if (f.type === 'ListDirResponse') {
+    session.remoteDir = f.currentPath || '';
+    session.remoteEntries = f.entries || [];
+    filesPathEl.textContent = session.remoteDir || 'Drives';
+    if (f.error) filesStatusEl.textContent = `Error: ${f.error}`;
+    renderRemoteFiles();
+  } else if (f.type === 'Offer' && f.direction === 'HostToViewer') {
+    session.downloads.set(f.transferId, { fileName: f.fileName, totalSize: f.totalSize, chunks: [], received: 0 });
+    filesStatusEl.textContent = `Downloading ${f.fileName}...`;
+  } else if (f.type === 'Chunk') {
+    const dl = session.downloads.get(f.transferId);
+    if (dl) {
+      dl.chunks.push(f.data);
+      dl.received += f.data.length;
+      const pct = dl.totalSize ? Math.round((dl.received * 100) / dl.totalSize) : 100;
+      filesStatusEl.textContent = `Downloading ${dl.fileName}: ${pct}%`;
+      sendSession({ type: 'File', file: { type: 'ChunkAck', transferId: f.transferId, ackedOffset: dl.received } });
+    }
+  } else if (f.type === 'Complete') {
+    const dl = session.downloads.get(f.transferId);
+    if (dl) {
+      const blob = new Blob(dl.chunks);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = dl.fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      session.downloads.delete(f.transferId);
+      filesStatusEl.textContent = `Saved ${dl.fileName} to Downloads.`;
+    }
+  } else if (f.type === 'Cancel') {
+    session.downloads.delete(f.transferId);
+    filesStatusEl.textContent = `Transfer cancelled: ${f.reason}`;
+  }
+}
+
+function renderRemoteFiles() {
+  if (!session) return;
+  filesListEl.innerHTML = '';
+  for (const ent of session.remoteEntries) {
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    row.innerHTML = `
+      <div class="file-row-left">
+        <span class="file-badge ${ent.isDir ? 'dir' : ''}">${ent.isDir ? 'DIR' : 'FILE'}</span>
+        <span class="file-name">${escapeHtml(ent.name)}</span>
+      </div>
+      ${ent.isDir
+        ? '<button type="button" class="btn-ghost-sm">Open</button>'
+        : `<button type="button" class="btn-primary-sm">${formatBytes(ent.size)} ↓</button>`}
+    `;
+    row.querySelector('button').onclick = () => {
+      if (ent.isDir) {
+        requestRemoteDir(ent.fullPath);
+      } else {
+        const tid = session.nextTransferId++;
+        sendSession({
+          type: 'File',
+          file: { type: 'DownloadRequest', transferId: tid, remotePath: ent.fullPath, localTargetPath: ent.name },
+        });
+        filesStatusEl.textContent = `Requesting ${ent.name}...`;
+      }
+    };
+    filesListEl.appendChild(row);
+  }
+}
+
+filesBtn.onclick = () => {
+  filesDrawer.classList.toggle('hidden');
+  if (!filesDrawer.classList.contains('hidden') && session && session.remoteEntries.length === 0) {
+    requestRemoteDir(null);
+  }
+};
+closeFilesBtn.onclick = () => filesDrawer.classList.add('hidden');
+filesDrivesBtn.onclick = () => requestRemoteDir(null);
+filesRefreshBtn.onclick = () => requestRemoteDir(session?.remoteDir || null);
+filesUpBtn.onclick = () => {
+  if (!session || !session.remoteDir) return requestRemoteDir(null);
+  const parts = session.remoteDir.replace(/[\\/]+$/, '').split(/[\\/]/);
+  if (parts.length <= 1) return requestRemoteDir(null);
+  parts.pop();
+  let up = parts.join('\\');
+  if (/^[A-Za-z]:$/.test(up)) up += '\\';
+  requestRemoteDir(up);
+};
+
+fileUploadInput.onchange = async () => {
+  const file = fileUploadInput.files?.[0];
+  fileUploadInput.value = '';
+  if (!file || !session || !session.connected) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const hash = sha256(bytes);
+  const tid = session.nextTransferId++;
+  const sep = session.remoteDir.endsWith('\\') || session.remoteDir.endsWith('/') ? '' : '\\';
+  const targetPath = session.remoteDir ? `${session.remoteDir}${sep}${file.name}` : file.name;
+  filesStatusEl.textContent = `Uploading ${file.name} (${formatBytes(bytes.length)})...`;
+  sendSession({
+    type: 'File',
+    file: {
+      type: 'Offer',
+      transferId: tid,
+      direction: 'ViewerToHost',
+      targetPath,
+      fileName: file.name,
+      totalSize: bytes.length,
+      sha256: hash,
+      startOffset: 0,
+    },
+  });
+  const CHUNK = 32768;
+  for (let off = 0; off < bytes.length; off += CHUNK) {
+    const slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
+    sendSession({ type: 'File', file: { type: 'Chunk', transferId: tid, offset: off, data: slice } });
+  }
+  sendSession({ type: 'File', file: { type: 'Complete', transferId: tid, sha256: hash } });
+  filesStatusEl.textContent = `Uploaded ${file.name}!`;
+  setTimeout(() => requestRemoteDir(session?.remoteDir || null), 600);
 };
 
 kbdBtn.onclick = () => {
