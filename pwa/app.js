@@ -87,6 +87,9 @@ const closeChatBtn = document.getElementById('close-chat-btn');
 const chatMessagesEl = document.getElementById('chat-messages');
 const chatForm = document.getElementById('chat-form');
 const chatInput = document.getElementById('chat-input');
+const kbdHidePill = document.getElementById('kbd-hide-pill');
+let kbdOpen = false;
+let kbdLastBlurAt = 0;
 
 function loadOrCreateIdentity() {
   try {
@@ -389,7 +392,10 @@ function teardownSession(errorMsg) {
   viewerView.classList.add('hidden');
   homeView.classList.remove('hidden');
   chatDrawer.classList.add('hidden');
+  chatDrawer.classList.remove('kbd-open');
   filesDrawer.classList.add('hidden');
+  gestureHint.classList.add('hidden');
+  hideKeyboard();
   if (errorMsg) showConnectError(errorMsg);
 }
 
@@ -467,6 +473,7 @@ function handleSessionMessage(msg) {
       overlayStageEl.textContent = 'Waiting for first video frame...';
       saveRecent(session.targetId, msg.hostName, session.peer?.fingerprint);
       savePeerCreds(session.targetId, remotePwInput.value.trim(), unattendedChk.checked);
+      maybeShowGestureHint();
       populateMonitors();
       initVideoDecoder();
       sendSession({ type: 'RequestKeyframe' });
@@ -666,10 +673,9 @@ function applyCanvasTransform() {
 canvas.addEventListener('touchstart', (e) => {
   if (!session || !session.connected || !session.permissions.allowInput) return;
   e.preventDefault();
-  // Dismiss soft keyboard if user touches the remote canvas to pan/move mouse
-  if (document.activeElement === kbdInput) {
-    kbdInput.blur();
-    kbdBtn.classList.remove('active');
+  // Dismiss any soft keyboard (remote typing or chat) when the user touches the remote screen
+  if (kbdOpen || document.activeElement === kbdInput || document.activeElement === chatInput) {
+    hideKeyboard();
   }
   touchMoved = false;
   touchStartTime = performance.now();
@@ -682,6 +688,14 @@ canvas.addEventListener('touchstart', (e) => {
     // Double-tap-and-hold OR Drag Lock -> hold Left Mouse Button while dragging
     if (dragLock || now - lastTapTime < 280) {
       dragHolding = true;
+      if (!session.touchpadMode) {
+        const t = e.changedTouches[0];
+        const rect = canvas.getBoundingClientRect();
+        session.cursorX = Math.min(1, Math.max(0, (t.clientX - rect.left) / Math.max(1, rect.width)));
+        session.cursorY = Math.min(1, Math.max(0, (t.clientY - rect.top) / Math.max(1, rect.height)));
+        sendSession({ type: 'Input', event: { type: 'MouseMove', xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor } });
+      }
+      haptic(20);
       sendSession({
         type: 'Input',
         event: { type: 'MouseButton', button: 'Left', pressed: true, xNorm: session.cursorX, yNorm: session.cursorY, monitorIndex: session.activeMonitor },
@@ -691,6 +705,7 @@ canvas.addEventListener('touchstart', (e) => {
       longPressTimer = setTimeout(() => {
         if (!touchMoved && activeTouches.size === 1 && !dragHolding) {
           touchMoved = true;
+          haptic(25);
           sendClick('Right');
         }
       }, 480);
@@ -920,7 +935,13 @@ function handleFileMessage(f) {
     session.remoteDir = f.currentPath || '';
     session.remoteEntries = f.entries || [];
     filesPathEl.textContent = session.remoteDir || 'Drives';
-    if (f.error) filesStatusEl.textContent = `Error: ${f.error}`;
+    if (f.error) {
+      filesStatusEl.textContent = /disabled/i.test(f.error)
+        ? `Error: ${f.error} — กด Disconnect แล้วเชื่อมต่อใหม่ (แอปเวอร์ชันเก่าอาจไม่ได้ขอสิทธิ์ไฟล์) หรือให้เครื่องปลายทางติ๊ก Allow file transfer ตอนกด Accept`
+        : `Error: ${f.error}`;
+    } else {
+      filesStatusEl.textContent = 'Tap a folder to open, or Download a file.';
+    }
     renderRemoteFiles();
   } else if (f.type === 'Offer' && f.direction === 'HostToViewer') {
     session.downloads.set(f.transferId, { fileName: f.fileName, totalSize: f.totalSize, chunks: [], received: 0 });
@@ -985,6 +1006,11 @@ function renderRemoteFiles() {
 }
 
 filesBtn.onclick = () => {
+  if (filesDrawer.classList.contains('hidden')) {
+    hideKeyboard();
+    closeChat();
+    morePopover.classList.add('hidden');
+  }
   filesDrawer.classList.toggle('hidden');
   if (!filesDrawer.classList.contains('hidden') && session && session.remoteEntries.length === 0) {
     requestRemoteDir(null);
@@ -1037,18 +1063,21 @@ fileUploadInput.onchange = async () => {
 };
 
 kbdBtn.onclick = () => {
-  if (document.activeElement === kbdInput) {
-    kbdInput.blur();
-    kbdBtn.classList.remove('active');
-  } else {
-    kbdInput.value = '';
-    kbdInput.focus();
-    kbdBtn.classList.add('active');
-  }
+  // On some mobile browsers the input blurs on touchstart of this button,
+  // so treat "blurred a moment ago" as "was open" to make the button a true toggle.
+  const wasOpen = kbdOpen || performance.now() - kbdLastBlurAt < 400;
+  if (wasOpen) hideKeyboard();
+  else showKeyboard();
 };
 
+kbdHidePill.onclick = () => hideKeyboard();
+
 kbdInput.addEventListener('blur', () => {
+  if (kbdOpen) kbdLastBlurAt = performance.now();
+  kbdOpen = false;
+  kbdInput.setAttribute('readonly', 'readonly');
   kbdBtn.classList.remove('active');
+  updateViewportLayout();
 });
 
 dragLockBtn.onclick = () => {
@@ -1086,19 +1115,38 @@ document.getElementById('right-click-btn').onclick = () => {
 };
 
 chatBtn.onclick = () => {
-  chatDrawer.classList.toggle('hidden');
-  if (!chatDrawer.classList.contains('hidden') && session) {
+  if (chatDrawer.classList.contains('hidden')) openChat();
+  else closeChat();
+};
+closeChatBtn.onclick = () => closeChat();
+
+function openChat() {
+  hideKeyboard();
+  filesDrawer.classList.add('hidden');
+  morePopover.classList.add('hidden');
+  chatDrawer.classList.remove('hidden');
+  chatBtn.classList.add('active');
+  if (session) {
     session.unreadChat = 0;
     chatBtn.textContent = '💬';
-    chatBtn.classList.add('active');
-  } else {
-    chatBtn.classList.remove('active');
   }
-};
-closeChatBtn.onclick = () => {
+  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  updateViewportLayout();
+}
+
+function closeChat() {
+  if (document.activeElement === chatInput) chatInput.blur();
   chatDrawer.classList.add('hidden');
+  chatDrawer.classList.remove('kbd-open');
   chatBtn.classList.remove('active');
-};
+  updateViewportLayout();
+}
+
+chatInput.addEventListener('focus', () => setTimeout(updateViewportLayout, 50));
+chatInput.addEventListener('blur', () => setTimeout(updateViewportLayout, 50));
+chatInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeChat();
+});
 
 chatForm.onsubmit = (e) => {
   e.preventDefault();
@@ -1117,6 +1165,63 @@ function appendChatBubble(chat, isOwn) {
   div.innerHTML = `<div class="bubble-meta">${escapeHtml(chat.senderName)} · ${t}</div><div>${escapeHtml(chat.text)}</div>`;
   chatMessagesEl.appendChild(div);
   chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+}
+
+// ---------------- Soft keyboard + visual viewport handling ----------------
+const gestureHint = document.getElementById('gesture-hint');
+const GESTURE_HINT_KEY = 'deskcontrol_pwa_gesture_hint_v1';
+
+function showKeyboard() {
+  if (!session || !session.connected) return;
+  kbdInput.removeAttribute('readonly');
+  kbdInput.value = '';
+  kbdInput.focus({ preventScroll: true });
+  kbdOpen = true;
+  kbdBtn.classList.add('active');
+  updateViewportLayout();
+}
+
+// Reliably dismisses the soft keyboard on iOS/Android: marking the input
+// readonly before blurring stops the OS from re-opening it on the next touch.
+function hideKeyboard() {
+  kbdOpen = false;
+  kbdInput.setAttribute('readonly', 'readonly');
+  kbdInput.blur();
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && typeof ae.blur === 'function') ae.blur();
+  kbdBtn.classList.remove('active');
+  updateViewportLayout();
+}
+
+function updateViewportLayout() {
+  const vv = window.visualViewport;
+  const vvTop = vv ? vv.offsetTop : 0;
+  const vvH = vv ? vv.height : window.innerHeight;
+  document.documentElement.style.setProperty('--vv-top', `${vvTop}px`);
+  document.documentElement.style.setProperty('--vv-h', `${vvH}px`);
+  const keyboardUp = vvH < window.innerHeight - 120;
+  const chatTyping = document.activeElement === chatInput;
+  chatDrawer.classList.toggle('kbd-open', !chatDrawer.classList.contains('hidden') && (chatTyping || keyboardUp));
+  if (kbdHidePill) kbdHidePill.classList.toggle('hidden', !(kbdOpen && keyboardUp));
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', updateViewportLayout);
+  window.visualViewport.addEventListener('scroll', updateViewportLayout);
+}
+window.addEventListener('resize', updateViewportLayout);
+
+function maybeShowGestureHint() {
+  if (localStorage.getItem(GESTURE_HINT_KEY)) return;
+  gestureHint.classList.remove('hidden');
+}
+document.getElementById('gesture-hint-ok').onclick = () => {
+  gestureHint.classList.add('hidden');
+  localStorage.setItem(GESTURE_HINT_KEY, '1');
+};
+
+function haptic(ms = 12) {
+  try { if (navigator.vibrate) navigator.vibrate(ms); } catch (_) { /* ignore */ }
 }
 
 renderRecent();

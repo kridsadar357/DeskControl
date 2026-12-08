@@ -150,17 +150,32 @@
     </div>
 
     <!-- Hidden input for native iOS/Android Thai & English keyboard -->
-    <input id="kbd-input" type="text" class="kbd-hidden" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" />
+    <input id="kbd-input" type="text" class="kbd-hidden" readonly autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" />
+
+    <!-- Floating "hide keyboard" pill, pinned just above the soft keyboard -->
+    <button id="kbd-hide-pill" type="button" class="kbd-hide-pill hidden">⌄ ซ่อนคีย์บอร์ด</button>
+
+    <!-- One-time gesture hint -->
+    <div id="gesture-hint" class="gesture-hint hidden">
+      <div class="gh-title">วิธีใช้งานแบบสัมผัส</div>
+      <ul>
+        <li><b>แตะ</b> = คลิกซ้าย</li>
+        <li><b>กดค้าง</b> หรือ <b>แตะ 2 นิ้ว</b> = คลิกขวา</li>
+        <li><b>แตะ 2 ครั้งแล้วลากค้าง</b> = คลิกลาก (หรือเปิด Drag ใน ⌘)</li>
+        <li><b>ลาก 2 นิ้ว</b> = เลื่อน · <b>บีบ 2 นิ้ว</b> = ซูม</li>
+      </ul>
+      <button id="gesture-hint-ok" type="button" class="btn-primary-sm">เข้าใจแล้ว</button>
+    </div>
 
     <!-- Chat Drawer -->
     <aside id="chat-drawer" class="chat-drawer hidden">
       <div class="chat-head">
         <strong>Session Chat</strong>
-        <button id="close-chat-btn" type="button" class="btn-ghost-sm">Close</button>
+        <button id="close-chat-btn" type="button" class="drawer-close-btn" aria-label="Close chat">✕</button>
       </div>
       <div id="chat-messages" class="chat-messages"></div>
       <form id="chat-form" class="chat-form">
-        <input id="chat-input" type="text" placeholder="Type a message..." />
+        <input id="chat-input" type="text" placeholder="Type a message..." enterkeyhint="send" autocomplete="off" />
         <button type="submit" class="btn-primary-sm">Send</button>
       </form>
     </aside>

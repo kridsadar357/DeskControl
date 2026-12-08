@@ -237,6 +237,55 @@ fn format_chat_time(timestamp_ms: u64) -> String {
         .unwrap_or_default()
 }
 
+const CHAT_PANEL_W: f32 = 350.0;
+const CHAT_LIST_H: f32 = 320.0;
+
+/// Fixed-size chat body shared by host and viewer chat windows.
+/// Uses constant widths (never `available_width`) so the egui window cannot
+/// feed its own size back into its content and grow every frame.
+fn render_chat_panel(
+    ui: &mut egui::Ui,
+    messages: &[ChatMessage],
+    own_name: &str,
+    draft: &mut String,
+    scroll_salt: &str,
+) -> Option<String> {
+    ui.set_min_width(CHAT_PANEL_W);
+    ui.set_max_width(CHAT_PANEL_W);
+    egui::ScrollArea::vertical()
+        .id_salt(scroll_salt)
+        .auto_shrink([false, false])
+        .min_scrolled_height(CHAT_LIST_H)
+        .max_height(CHAT_LIST_H)
+        .max_width(CHAT_PANEL_W)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            ui.set_width(CHAT_PANEL_W - 14.0);
+            render_chat_messages(ui, messages, own_name);
+        });
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let mut send_text = None;
+    ui.horizontal(|ui| {
+        let resp = ui.add_sized(
+            [CHAT_PANEL_W - 80.0, 30.0],
+            egui::TextEdit::singleline(draft).hint_text("Type a message..."),
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let send_btn = egui::Button::new(
+            egui::RichText::new("Send").strong().color(egui::Color32::WHITE),
+        )
+        .fill(egui::Color32::from_rgb(37, 99, 235));
+        if (ui.add_sized([70.0, 30.0], send_btn).clicked() || enter) && !draft.trim().is_empty() {
+            send_text = Some(draft.trim().to_string());
+            draft.clear();
+            resp.request_focus();
+        }
+    });
+    send_text
+}
+
 fn render_chat_messages(ui: &mut egui::Ui, messages: &[ChatMessage], own_name: &str) {
     if messages.is_empty() {
         ui.add_space(24.0);
@@ -246,7 +295,7 @@ fn render_chat_messages(ui: &mut egui::Ui, messages: &[ChatMessage], own_name: &
         return;
     }
 
-    let max_bubble_w = (ui.available_width() * 0.78).max(160.0);
+    let max_bubble_w = (CHAT_PANEL_W - 14.0) * 0.78;
     for m in messages {
         let is_own = m.sender_name == own_name;
         let time_str = format_chat_time(m.timestamp_ms);
@@ -1194,38 +1243,14 @@ impl RdeskApp {
         egui::Window::new(peer_title)
             .id(egui::Id::new("host_session_chat_window"))
             .open(&mut open)
-            .fixed_size([370.0, 420.0])
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(ctx.screen_rect().right_top() + egui::vec2(-390.0, 70.0))
             .show(ctx, |ui| {
                 let msgs = self.host_chats.get(&sid).map(|v| v.as_slice()).unwrap_or(&[]);
-                egui::ScrollArea::vertical()
-                    .id_salt("host_chat_scroll")
-                    .max_height(335.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        render_chat_messages(ui, msgs, &self.config.device_name);
-                    });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
                 let draft = self.host_chat_drafts.entry(sid).or_default();
-                ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 78.0).max(140.0);
-                    let resp = ui.add_sized(
-                        [input_w, 30.0],
-                        egui::TextEdit::singleline(draft).hint_text("Type a message..."),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let send_btn = egui::Button::new(
-                        egui::RichText::new("Send").strong().color(egui::Color32::WHITE),
-                    )
-                    .fill(egui::Color32::from_rgb(37, 99, 235));
-                    if (ui.add_sized([70.0, 30.0], send_btn).clicked() || enter)
-                        && !draft.trim().is_empty()
-                    {
-                        send_text = Some(draft.trim().to_string());
-                        draft.clear();
-                    }
-                });
+                send_text =
+                    render_chat_panel(ui, msgs, &self.config.device_name, draft, "host_chat_scroll");
             });
         if let Some(txt) = send_text {
             let chat = ChatMessage {
@@ -3936,38 +3961,17 @@ impl RdeskApp {
             egui::Window::new(title)
                 .id(egui::Id::new("viewer_session_chat_window"))
                 .open(&mut open)
-                .fixed_size([370.0, 420.0])
+                .resizable(false)
+                .collapsible(false)
+                .default_pos(ctx.screen_rect().right_top() + egui::vec2(-390.0, 70.0))
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("viewer_chat_scroll")
-                        .max_height(335.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            render_chat_messages(ui, &vs.chat_messages, &self.config.device_name);
-                        });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let input_w = (ui.available_width() - 78.0).max(140.0);
-                        let resp = ui.add_sized(
-                            [input_w, 30.0],
-                            egui::TextEdit::singleline(&mut vs.chat_draft)
-                                .hint_text("Type a message..."),
-                        );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let send_btn = egui::Button::new(
-                            egui::RichText::new("Send").strong().color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(37, 99, 235));
-                        if (ui.add_sized([70.0, 30.0], send_btn).clicked() || enter)
-                            && !vs.chat_draft.trim().is_empty()
-                        {
-                            send_txt = Some(vs.chat_draft.trim().to_string());
-                            vs.chat_draft.clear();
-                        }
-                    });
+                    send_txt = render_chat_panel(
+                        ui,
+                        &vs.chat_messages,
+                        &self.config.device_name,
+                        &mut vs.chat_draft,
+                        "viewer_chat_scroll",
+                    );
                 });
             if let Some(txt) = send_txt {
                 if let Some(sid) = vs.session_id {

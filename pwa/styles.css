@@ -452,11 +452,65 @@ input:focus { border-color: #3b82f6; }
 
 .kbd-hidden {
   position: fixed;
-  left: -9999px;
-  top: 0;
+  left: 0;
+  bottom: 0;
   width: 1px;
   height: 1px;
   opacity: 0;
+  font-size: 16px; /* >=16px prevents iOS auto-zoom on focus */
+  pointer-events: none;
+  caret-color: transparent;
+}
+
+.kbd-hide-pill {
+  position: fixed;
+  right: 12px;
+  top: calc(var(--vv-top, 0px) + var(--vv-h, 100dvh) - 46px);
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  background: rgba(29, 78, 216, 0.92);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  z-index: 40;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+
+.gesture-hint {
+  position: fixed;
+  left: 50%;
+  bottom: calc(76px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: min(340px, calc(100vw - 24px));
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.95);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  z-index: 35;
+  font-size: 13px;
+}
+.gesture-hint .gh-title { font-weight: 700; margin-bottom: 6px; }
+.gesture-hint ul { margin: 0 0 10px; padding-left: 18px; line-height: 1.65; color: #cbd5e1; }
+.gesture-hint button { width: 100%; }
+
+.drawer-close-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.95);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
 }
 
 /* Drawers */
@@ -479,12 +533,20 @@ input:focus { border-color: #3b82f6; }
   z-index: 32;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
 }
+/* While the soft keyboard is open, pin the chat to the visible viewport
+   so its header (and close button) never slides under the status bar. */
+.chat-drawer.kbd-open {
+  top: calc(var(--vv-top, 0px) + 8px + env(safe-area-inset-top));
+  height: calc(var(--vv-h, 100dvh) - 16px - env(safe-area-inset-top));
+  max-height: none;
+}
 .chat-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 14px;
+  padding: 8px 10px 8px 14px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 .chat-messages {
   flex: 1;
@@ -504,8 +566,8 @@ input:focus { border-color: #3b82f6; }
 .bubble.own { align-self: flex-end; background: #1d4ed8; color: #fff; }
 .bubble.remote { align-self: flex-start; background: #1f2937; border: 1px solid #374151; }
 .bubble-meta { font-size: 10px; opacity: 0.75; margin-bottom: 2px; }
-.chat-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); }
-.chat-form input { flex: 1; padding: 9px 10px; font-size: 14px; }
+.chat-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--border); flex-shrink: 0; }
+.chat-form input { flex: 1; min-width: 0; padding: 9px 10px; font-size: 16px; }
 
 .files-drawer {
   position: fixed;
