@@ -1469,19 +1469,55 @@ kbdInput.addEventListener('input', () => {
   kbdInput.value = '';
 });
 
+// Hardware keyboard (iPad / Bluetooth) navigation keys -> extended VKs.
+const NAV_KEYS = {
+  ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28,
+  Delete: 0x2E, Home: 0x24, End: 0x23, PageUp: 0x21, PageDown: 0x22, Insert: 0x2D,
+};
+
 kbdInput.addEventListener('keydown', (e) => {
   if (!session || !session.connected) return;
   if (e.key === 'Backspace') { sendVk(0x08); e.preventDefault(); }
   else if (e.key === 'Enter') { sendVk(0x0D); e.preventDefault(); }
   else if (e.key === 'Escape') { sendVk(0x1B); e.preventDefault(); }
   else if (e.key === 'Tab') { sendVk(0x09); e.preventDefault(); }
+  else if (NAV_KEYS[e.key]) { sendVk(NAV_KEYS[e.key], true); e.preventDefault(); }
 });
 
 document.querySelectorAll('.key-chip[data-vk]').forEach((btn) => {
-  btn.onclick = () => {
-    if (!session || !session.connected) return;
-    sendVk(Number(btn.dataset.vk), btn.dataset.ext === '1');
+  const vk = Number(btn.dataset.vk);
+  const ext = btn.dataset.ext === '1';
+  if (btn.dataset.repeat !== '1') {
+    btn.onclick = () => {
+      if (!session || !session.connected) return;
+      sendVk(vk, ext);
+    };
+    return;
+  }
+  // Arrows / Bksp / Del / PgUp / PgDn: tap = one press, hold = auto-repeat.
+  let delayTimer = null;
+  let repeatTimer = null;
+  const stop = () => {
+    clearTimeout(delayTimer);
+    clearInterval(repeatTimer);
+    delayTimer = repeatTimer = null;
+    btn.classList.remove('active');
   };
+  btn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (!session || !session.connected) return;
+    stop();
+    btn.classList.add('active');
+    sendVk(vk, ext);
+    delayTimer = setTimeout(() => {
+      repeatTimer = setInterval(() => {
+        if (!session || !session.connected) { stop(); return; }
+        sendVk(vk, ext);
+      }, 70);
+    }, 400);
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => btn.addEventListener(t, stop));
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
 });
 
 function sendCombo(vks) {

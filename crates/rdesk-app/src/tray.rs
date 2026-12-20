@@ -49,8 +49,12 @@ mod win {
     }
 
     pub fn try_acquire_service_instance() -> Option<SingleInstanceGuard> {
+        try_acquire_named_instance(w!("Global\\DeskControlServiceSingleton"))
+    }
+
+    pub fn try_acquire_named_instance(name: windows::core::PCWSTR) -> Option<SingleInstanceGuard> {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Global\\DeskControlServiceSingleton")).ok()?;
+            let handle = CreateMutexW(None, false, name).ok()?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
                 return None;
@@ -252,7 +256,10 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{restore_main_window, spawn_tray, try_acquire_service_instance, try_acquire_single_instance};
+pub use win::{
+    restore_main_window, spawn_tray, try_acquire_named_instance, try_acquire_service_instance,
+    try_acquire_single_instance,
+};
 
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;

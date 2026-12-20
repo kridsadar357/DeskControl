@@ -5,7 +5,8 @@
 #
 # Output (target\package\, which the relay serves at /downloads/):
 #   rdesk.exe                       - used by the in-app auto-updater
-#   DeskControl-v<ver>-win64.zip    - manual download (rdesk.exe + service .bat helpers)
+#   DeskControl-Setup-v<ver>-win64.exe - installer (shortcuts, firewall rule, optional service)
+#   DeskControl-v<ver>-win64.zip    - portable download (rdesk.exe + service .bat helpers)
 #   update.json                     - update manifest read by installed copies
 #
 # Requires: Rust (stable-x86_64-pc-windows-msvc) + Visual Studio 2022 Build Tools.
@@ -66,6 +67,19 @@ Remove-Item $Zip -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $Stage "*") -DestinationPath $Zip
 Remove-Item -Recurse -Force $Stage
 
+$IsccCandidates = @(
+    (Get-Command iscc.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) }
+if ($IsccCandidates) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "deploy\installer\build-installer.ps1") -SkipBuild
+    if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+} else {
+    Write-Warning "Inno Setup 6 not found - skipping DeskControl-Setup-v$Version-win64.exe"
+}
+
 Write-Host "[4/4] Writing update.json..." -ForegroundColor Cyan
 $Notes = @"
 DeskControl v$Version
@@ -86,9 +100,9 @@ $Json = [ordered]@{
 $Hash = (Get-FileHash $Exe -Algorithm SHA256).Hash
 Write-Host ""
 Write-Host "Done. Files in $Pkg :" -ForegroundColor Green
-Get-ChildItem $Pkg -File | Where-Object { $_.Name -match 'rdesk.exe|win64.zip|update.json' } |
+Get-ChildItem $Pkg -File | Where-Object { $_.Name -match 'rdesk.exe|win64.zip|win64.exe|update.json' } |
     ForEach-Object { "  {0,-34} {1,10:N0} bytes" -f $_.Name, $_.Length }
 Write-Host "  rdesk.exe SHA-256: $Hash"
 Write-Host ""
-Write-Host "Upload target\package\{rdesk.exe, DeskControl-v$Version-win64.zip, update.json} to the relay's downloads folder" -ForegroundColor Yellow
+Write-Host "Upload target\package\{rdesk.exe, DeskControl-Setup-v$Version-win64.exe, DeskControl-v$Version-win64.zip, update.json} to the relay's downloads folder" -ForegroundColor Yellow
 Write-Host "(compose mounts ../target/package -> /app/downloads). Installed copies will offer v$Version on next update check."

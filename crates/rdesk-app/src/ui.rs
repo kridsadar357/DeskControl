@@ -574,6 +574,10 @@ pub struct RdeskApp {
     service_ipc_task: Option<tokio::task::JoinHandle<()>>,
     tray_rx: Option<std_mpsc::Receiver<TrayAction>>,
     allow_quit: bool,
+    /// Started by autostart with --background: hide on the first frame.
+    pub start_hidden: bool,
+    autostart_enabled: bool,
+    autostart_status: Option<String>,
     self_update_tx: mpsc::UnboundedSender<Result<bool, String>>,
     self_update_rx: mpsc::UnboundedReceiver<Result<bool, String>>,
     self_updating: bool,
@@ -694,6 +698,9 @@ impl RdeskApp {
             service_ipc_task: None,
             tray_rx: None,
             allow_quit: false,
+            start_hidden: false,
+            autostart_enabled: crate::autostart::is_enabled(),
+            autostart_status: None,
             self_update_tx,
             self_update_rx,
             self_updating: false,
@@ -734,8 +741,14 @@ impl RdeskApp {
                                         Ok(Some(line)) => {
                                             if let Ok(msg) = serde_json::from_str::<crate::service::HostAgentEventMsg>(&line) {
                                                 let ev = match msg {
-                                                    crate::service::HostAgentEventMsg::ConsentRequested(r) => HostEvent::ConsentRequested(r),
-                                                    crate::service::HostAgentEventMsg::SessionStarted(info) => HostEvent::SessionStarted(info),
+                                                    crate::service::HostAgentEventMsg::ConsentRequested(r) => {
+                                                        crate::tray::restore_main_window();
+                                                        HostEvent::ConsentRequested(r)
+                                                    }
+                                                    crate::service::HostAgentEventMsg::SessionStarted(info) => {
+                                                        crate::tray::restore_main_window();
+                                                        HostEvent::SessionStarted(info)
+                                                    }
                                                     crate::service::HostAgentEventMsg::SessionEnded { session_id, reason } => HostEvent::SessionEnded { session_id, reason },
                                                     crate::service::HostAgentEventMsg::Chat { session_id, chat } => HostEvent::SessionMessage {
                                                         session_id,
@@ -1869,7 +1882,7 @@ impl RdeskApp {
             (SettingsTab::Network, "⇄", "Network", "Device name, relay server, direct LAN port and account sync."),
             (SettingsTab::Security, "◈", "Security", "One-time passwords, unattended access, trusted peers and 2FA."),
             (SettingsTab::Streaming, "▶", "Streaming", "Video quality, frame rate and bandwidth for hosted sessions."),
-            (SettingsTab::Service, "⚙", "Service", "Run DeskControl as a background service for unattended access."),
+            (SettingsTab::Service, "⚙", "Startup & Service", "Start at sign-in, and the background service for unattended access."),
             (SettingsTab::Updates, "↻", "Updates", "Check for and install new DeskControl versions."),
         ];
 
@@ -2062,6 +2075,19 @@ impl RdeskApp {
             } else {
                 self.net.update_config(self.config.clone());
                 self.settings_status = Some("Saved.".into());
+                // The Windows service hosts this PC with its own copy of the
+                // config; without a sync, unattended/password changes only
+                // reach the GUI and remote peers get "unattended access disabled".
+                #[cfg(windows)]
+                if is_service_installed_and_running().0 {
+                    self.service_status_cache = None;
+                    self.settings_status = Some(
+                        match launch_elevated_service_action(true, &self.data_dir) {
+                            Ok(()) => "Saved. Syncing to the DeskControl service - accept the UAC prompt.".into(),
+                            Err(e) => format!("Saved, but the service was NOT updated ({e}). Use Service > Install / Sync Service."),
+                        },
+                    );
+                }
             }
     }
 
@@ -2434,6 +2460,44 @@ impl RdeskApp {
             }
 
             SettingsTab::Service => {
+                ui.label(
+                    egui::RichText::new("STARTUP")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                ui.add_space(8.0);
+                if crate::autostart::supported() {
+                    let label = if cfg!(windows) {
+                        "Start DeskControl when I sign in to Windows (runs in the tray)"
+                    } else {
+                        "Open DeskControl when I log in to this Mac"
+                    };
+                    if ui.checkbox(&mut self.autostart_enabled, label).changed() {
+                        let want = self.autostart_enabled;
+                        match crate::autostart::set_enabled(want) {
+                            Ok(()) => {
+                                self.autostart_status = Some(
+                                    if want { "Start at sign-in: on" } else { "Start at sign-in: off" }.into(),
+                                );
+                                if !self.config.autostart_initialized {
+                                    self.config.autostart_initialized = true;
+                                    let _ = save_config(&self.data_dir, &self.config);
+                                }
+                            }
+                            Err(e) => {
+                                self.autostart_enabled = crate::autostart::is_enabled();
+                                self.autostart_status = Some(format!("Could not change start at sign-in: {e:#}"));
+                            }
+                        }
+                    }
+                    if let Some(st) = &self.autostart_status {
+                        ui.weak(st);
+                    }
+                } else {
+                    ui.weak("Start at sign-in is not available on this platform.");
+                }
+                ui.add_space(16.0);
                 ui.label(
                     egui::RichText::new("WINDOWS UNATTENDED SERVICE")
                         .small()
@@ -4974,6 +5038,16 @@ impl RdeskApp {
 
 impl eframe::App for RdeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.start_hidden {
+            self.start_hidden = false;
+            // Windows only: the tray icon brings it back, and consent/session
+            // events re-show it (see main.rs). macOS has no tray icon and a
+            // minimized window may not process the Accept/Deny prompt, so
+            // there the window simply opens at login.
+            if cfg!(windows) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
         // Close-to-tray only where a tray icon exists (Windows); elsewhere the
         // window would vanish with no way to bring it back.
         if cfg!(windows) && ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {

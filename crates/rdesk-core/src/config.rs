@@ -59,6 +59,9 @@ pub struct AppConfig {
     pub update_manifest_url: String,
     pub webhook_url: Option<String>,
     pub recent_peers: Vec<RecentPeer>,
+    /// Set once the first-run "start at sign-in" default has been applied, so a
+    /// user who later turns autostart off is not overridden.
+    pub autostart_initialized: bool,
 }
 
 impl Default for AppConfig {
@@ -89,6 +92,7 @@ impl Default for AppConfig {
             update_manifest_url: default_update_manifest_url().to_string(),
             webhook_url: None,
             recent_peers: Vec::new(),
+            autostart_initialized: false,
         }
     }
 }
