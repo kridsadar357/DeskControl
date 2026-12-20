@@ -56,6 +56,11 @@ mod win_impl {
         DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
         TokenSessionId, TOKEN_ALL_ACCESS,
     };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows::Win32::System::Registry::{
         RegCreateKeyExW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
         REG_OPTION_NON_VOLATILE,
@@ -70,7 +75,7 @@ mod win_impl {
         SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
         SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
         SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
         SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::Win32::System::Threading::{
@@ -117,7 +122,11 @@ mod win_impl {
                 if let Some(stop) = STOP_SIGNAL.get() {
                     stop.store(true, Ordering::SeqCst);
                 }
-                report_service_status(SERVICE_STOPPED, 0);
+                // Only STOP_PENDING here: reporting STOPPED lets the process exit
+                // before service_main terminates the host agent, orphaning it.
+                // A restarted service then spawns a second agent and the two
+                // fight over the same PeerId on the relay.
+                report_service_status(SERVICE_STOP_PENDING, 0);
                 0
             }
             SERVICE_CONTROL_INTERROGATE | SERVICE_CONTROL_SESSIONCHANGE => 0,
@@ -131,7 +140,7 @@ mod win_impl {
             let mut st = SERVICE_STATUS {
                 dwServiceType: SERVICE_WIN32_OWN_PROCESS,
                 dwCurrentState: state,
-                dwControlsAccepted: if state == SERVICE_START_PENDING {
+                dwControlsAccepted: if state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING {
                     0
                 } else {
                     0x0001 | 0x0004 | 0x0080 // STOP | SHUTDOWN | SESSIONCHANGE
@@ -202,7 +211,12 @@ mod win_impl {
                 }
             }
 
-            std::thread::sleep(Duration::from_secs(2));
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
 
         if let Some(h) = child_proc.take() {
@@ -263,10 +277,43 @@ mod win_impl {
         let _ = CloseHandle(dup_token);
         res?;
         let _ = CloseHandle(pi.hThread);
+        // Tie the agent's lifetime to this service process: if the service dies
+        // for any reason (crash, kill, SCM stop) the job handle closes and
+        // Windows terminates the agent too, so no orphan keeps the PeerId.
+        if let Some(job) = agent_job() {
+            if let Err(e) = AssignProcessToJobObject(job, pi.hProcess) {
+                tracing::warn!("AssignProcessToJobObject failed: {e}");
+            }
+        }
         Ok(pi.hProcess)
     }
 
+    fn agent_job() -> Option<HANDLE> {
+        static JOB: OnceLock<isize> = OnceLock::new();
+        let raw = *JOB.get_or_init(|| unsafe {
+            let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else {
+                return 0;
+            };
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            job.0 as isize
+        });
+        (raw != 0).then(|| HANDLE(raw as *mut c_void))
+    }
+
     pub fn run_headless_host_agent() -> Result<()> {
+        // Never run two agents: both would register the same PeerId and keep
+        // kicking each other off the relay ("peer reconnected").
+        let Some(_agent_guard) = crate::tray::try_acquire_named_instance(w!("Global\\DeskControlHostAgentSingleton")) else {
+            tracing::warn!("another host agent is already running; exiting");
+            return Ok(());
+        };
         let data_dir = default_data_dir(true);
         let identity = load_or_create_identity(&data_dir)?;
         let config = load_config(&data_dir);
@@ -467,6 +514,13 @@ mod win_impl {
         let service_dir = default_data_dir(true);
         std::fs::create_dir_all(&service_dir)?;
         if let Some(src) = sync_from_dir {
+            // Make sure the user's identity exists before syncing. Otherwise
+            // (e.g. installer runs --install-service before the GUI was ever
+            // opened) the service would mint its own ID while the GUI later
+            // shows a different one that nobody hosts -> "Peer offline".
+            if let Err(e) = rdesk_core::config::load_or_create_identity(src) {
+                tracing::warn!("could not create user identity in {}: {e:#}", src.display());
+            }
             for file in ["identity.json", "config.json"] {
                 let src_f = src.join(file);
                 let dst_f = service_dir.join(file);
@@ -561,7 +615,33 @@ mod win_impl {
                 Some(&failure as *const _ as *const c_void),
             );
 
-            let _ = StartServiceW(svc_handle, None);
+            // The host agent reads config.json / identity.json only at start-up,
+            // so a "sync" into an already running service must restart it or the
+            // new settings (e.g. the unattended password) never take effect.
+            let mut status = SERVICE_STATUS::default();
+            if ControlService(svc_handle, SERVICE_CONTROL_STOP, &mut status).is_ok() {
+                for _ in 0..50 {
+                    let mut ssp = SERVICE_STATUS_PROCESS::default();
+                    let mut needed = 0u32;
+                    let ok = QueryServiceStatusEx(
+                        svc_handle,
+                        SC_STATUS_PROCESS_INFO,
+                        Some(std::slice::from_raw_parts_mut(
+                            &mut ssp as *mut _ as *mut u8,
+                            std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+                        )),
+                        &mut needed,
+                    )
+                    .is_ok();
+                    if !ok || ssp.dwCurrentState == SERVICE_STOPPED {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            if let Err(e) = StartServiceW(svc_handle, None) {
+                tracing::warn!("StartServiceW failed: {e}");
+            }
             let _ = CloseServiceHandle(svc_handle);
             let _ = CloseServiceHandle(scm);
         }

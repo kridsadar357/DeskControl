@@ -249,6 +249,7 @@ impl RelayServer {
             &challenge,
             &signature,
         ) {
+            warn!("rejected registration of {peer_id} from {observed_addr}: bad signature: {e}");
             let err = encode_versioned(&RelayMessage::RegistrationError {
                 reason: format!("signature verification failed: {e}"),
             })?;
@@ -263,6 +264,7 @@ impl RelayServer {
             let mut reg = self.state.write().await;
             if let Some(existing) = reg.peers.get(&peer_id) {
                 if existing.ed25519_pk != ed25519_pk {
+                    warn!("rejected registration of {peer_id} from {observed_addr}: id collision");
                     let err = encode_versioned(&RelayMessage::RegistrationError {
                         reason: "peer id collision with another public key".into(),
                     })?;
@@ -409,6 +411,7 @@ impl RelayServer {
                         .map(|p| (p.ed25519_pk, p.candidates.clone(), p.tx.clone()))
                     else {
                         drop(reg);
+                        info!("connect {from_id} -> {target_id}: target offline");
                         self.send_to_peer(
                             from_id,
                             &RelayMessage::ConnectError {
@@ -438,6 +441,7 @@ impl RelayServer {
                 };
 
                 let (session_id, from_pk, target_pk, target_cands, target_tx, from_tx) = setup;
+                info!("connect {from_id} -> {target_id}: session {session_id} opened");
                 let incoming_bytes = encode_versioned(&RelayMessage::IncomingConnection {
                     request_id,
                     session_id,
@@ -542,6 +546,10 @@ impl RelayServer {
             let Some(sess) = reg.sessions.remove(&session_id) else {
                 return;
             };
+            info!(
+                "session {session_id} ({} <-> {}) closed: {reason}",
+                sess.peer_a, sess.peer_b
+            );
             let mut notify = Vec::new();
             for pid in [sess.peer_a, sess.peer_b] {
                 if let Some(p) = reg.peers.get_mut(&pid) {

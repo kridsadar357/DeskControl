@@ -2,6 +2,7 @@
 
 mod audio;
 mod audit;
+mod autostart;
 mod capture;
 mod clipboard;
 mod codec;
@@ -51,6 +52,12 @@ struct CliArgs {
     uninstall_service: bool,
     #[arg(long)]
     sync_dir: Option<PathBuf>,
+    /// Start hidden in the tray (Windows); used by autostart.
+    #[arg(long)]
+    background: bool,
+    /// Turn "start at sign-in" on or off and exit (used by the installer).
+    #[arg(long, value_name = "on|off")]
+    set_autostart: Option<String>,
 }
 
 fn load_app_icon() -> Option<eframe::egui::IconData> {
@@ -63,15 +70,90 @@ fn load_app_icon() -> Option<eframe::egui::IconData> {
     })
 }
 
+/// Opens `<data dir>/logs/<name>.log` for appending, rotating it to `.old.log`
+/// once it passes 5 MB. Release builds have no console, so without this file
+/// there is no way to diagnose connection problems on a user's machine.
+fn open_log_file(service_mode: bool, name: &str) -> Option<std::fs::File> {
+    let dir = default_data_dir(service_mode).join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{name}.log"));
+    if std::fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join(format!("{name}.old.log")));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+fn init_logging(args: &CliArgs) {
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let (service_mode, name) = if args.service {
+        (true, "service")
+    } else if args.host_agent {
+        (true, "host-agent")
+    } else {
+        (false, "rdesk")
+    };
+    match open_log_file(service_mode, name) {
+        Some(file) => tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        None => tracing_subscriber::fmt().with_env_filter(filter()).init(),
+    }
+    tracing::info!(
+        "DeskControl v{} starting ({})",
+        env!("CARGO_PKG_VERSION"),
+        name
+    );
+}
+
+/// When the Windows service is installed it hosts this PC with the identity in
+/// C:\ProgramData\rdesk, and the GUI only shows the ID. If the two identities
+/// differ, the GUI would display an ID that is never registered with the relay,
+/// so adopt the service's identity (keeping a backup of the old one).
+#[cfg(windows)]
+fn adopt_service_identity(user_dir: &std::path::Path) {
+    if !service::is_service_installed_and_running().0 {
+        return;
+    }
+    let svc_file = default_data_dir(true).join("identity.json");
+    let user_file = user_dir.join("identity.json");
+    let Ok(svc_raw) = std::fs::read(&svc_file) else {
+        tracing::warn!("service installed but {} is not readable", svc_file.display());
+        return;
+    };
+    if std::fs::read(&user_file).ok().as_deref() == Some(svc_raw.as_slice()) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(user_dir);
+    if user_file.exists() {
+        let _ = std::fs::copy(&user_file, user_dir.join("identity.before-service.json"));
+    }
+    match std::fs::write(&user_file, &svc_raw) {
+        Ok(()) => tracing::warn!("GUI identity differed from the service's; adopted the service identity"),
+        Err(e) => tracing::warn!("could not adopt service identity: {e}"),
+    }
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let args = CliArgs::parse();
+    init_logging(&args);
 
+    if let Some(v) = args.set_autostart.as_deref() {
+        let on = matches!(v, "on" | "1" | "true" | "yes");
+        autostart::set_enabled(on)?;
+        let data_dir = default_data_dir(false);
+        let mut cfg = load_config(&data_dir);
+        if !cfg.autostart_initialized {
+            cfg.autostart_initialized = true;
+            let _ = rdesk_core::config::save_config(&data_dir, &cfg);
+        }
+        return Ok(());
+    }
     if args.install_service {
         let fallback_dir = default_data_dir(false);
         let sync_from = args.sync_dir.as_deref().or(Some(fallback_dir.as_path()));
@@ -98,8 +180,14 @@ fn main() -> Result<()> {
     let service_running = false;
 
     let data_dir = default_data_dir(false);
+    #[cfg(windows)]
+    adopt_service_identity(&data_dir);
     let identity = load_or_create_identity(&data_dir)?;
+    tracing::info!("local ID {} (service running: {service_running})", identity.peer_id);
     let mut config = load_config(&data_dir);
+    if autostart::reconcile_on_startup(&mut config) {
+        let _ = rdesk_core::config::save_config(&data_dir, &config);
+    }
     if let Some(r) = args.relay {
         config.relay_url = r;
     }
@@ -109,7 +197,21 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    let (host_tx, host_rx) = mpsc::unbounded_channel::<HostEvent>();
+    let (host_tx, mut net_host_rx) = mpsc::unbounded_channel::<HostEvent>();
+    let (ui_host_tx, host_rx) = mpsc::unbounded_channel::<HostEvent>();
+    // While hidden in the tray (autostart / close-to-tray) the UI loop may not
+    // run, so pop the window from here: the Accept/Deny prompt and the active
+    // session banner must always be visible on the host.
+    rt.spawn(async move {
+        while let Some(ev) = net_host_rx.recv().await {
+            if matches!(ev, HostEvent::ConsentRequested(_) | HostEvent::SessionStarted(_)) {
+                tray::restore_main_window();
+            }
+            if ui_host_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
     let (viewer_tx, viewer_rx) = mpsc::unbounded_channel::<ViewerEvent>();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -135,6 +237,7 @@ fn main() -> Result<()> {
 
     let rt_handle = rt.handle().clone();
     let prefill_connect = args.connect;
+    let start_hidden = args.background;
     eframe::run_native(
         "DeskControl",
         native_options,
@@ -173,6 +276,7 @@ fn main() -> Result<()> {
                 cc.egui_ctx.clone(),
             );
             app.set_tray_and_service(tray_rx, service_running);
+            app.start_hidden = start_hidden;
             if let Some(cid) = prefill_connect {
                 app.set_initial_remote_id(cid);
             }
