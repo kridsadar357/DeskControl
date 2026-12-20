@@ -83,12 +83,12 @@ if ($IsccCandidates) {
 Write-Host "[4/4] Writing update.json..." -ForegroundColor Cyan
 $Notes = @"
 DeskControl v$Version
-- New Settings window: tab menu on the left, scrollable content, scales with the window
-- File transfer cards (top-right) show incoming files with progress, Open / Show in Explorer
-- Chat panel slides in from the bottom-right when a message arrives
-- Consistent dark theme; better minimum / maximized window layout
-- Fixes: phone-to-Mac uploads, relay health check, mobile wss:// connections
-- New: macOS host/viewer (.dmg) and iOS viewer
+- New Windows installer (no Visual C++ runtime needed)
+- Starts automatically when you sign in (Settings > Startup & Service to turn off)
+- Fix: PC showed an ID that could not be reached when the service was installed
+- Fix: two background agents fighting over the same ID after a service restart
+- Fix: unattended password changes now reach the Windows service
+- Logs are written to the DeskControl logs folder for troubleshooting
 "@
 $Json = [ordered]@{
     version      = $Version
